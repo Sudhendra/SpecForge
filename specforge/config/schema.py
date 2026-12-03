@@ -306,6 +306,12 @@ class ModelConfig(StrictConfigModel):
     use_fused_qknorm_rope: Optional[bool] = None
     #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
     use_fused_rmsnorm: bool = False
+    #: Opt-in delayed-scale single-pass FP8 GEMMs for draft backbone attention,
+    #: dense FFN (including fused SwiGLU->FP8), and target-feature fusion
+    #: projections. Preserves exact ``nn.Linear`` parameter names and checkpoint
+    #: ``state_dict`` keys. Requires CUDA sm>=8.9, Triton, FP16/BF16, and
+    #: 16-aligned dimensions; fails loudly if unsupported.
+    fp8_backbone: bool = False
     embedding_key: str = "model.embed_tokens.weight"
     lm_head_key: str = "lm_head.weight"
     #: t2d/d2t vocab-mapping tensor file for the draft ("" = model has none).
