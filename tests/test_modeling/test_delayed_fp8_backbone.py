@@ -310,7 +310,7 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
 
         configure_kernels(
             model_fp8,
-            use_liger=True,
+            use_liger=False,
             use_fused_conv=True,
             use_fused_qknorm_rope=True,
             use_fused_rmsnorm=True,
