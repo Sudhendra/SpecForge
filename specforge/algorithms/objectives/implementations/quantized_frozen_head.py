@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from specforge.losses import fused as fused_loss
+from specforge.losses.quantized_frozen_head import quantized_frozen_head_ce_loss
 
 from ..losses import ce_output_options
 from ..projection import LinearProjection
@@ -15,25 +16,15 @@ _NVFP4_MODES = frozenset({"nvfp4_fwd", "nvfp4"})
 
 
 def _quantized_frozen_head_support(request, group):
-    """Return None when quantized frozen-head CE applies, skip if off, or raise loudly.
+    """Return None when quantized frozen-head CE applies, otherwise raise.
 
-    When ``request.frozen_head_precision == "none"``, this returns a normal skip
-    reason so default training paths are untouched. Once a user explicitly opts
-    into ``"fp8"``, ``"nvfp4_fwd"``, or ``"nvfp4"``, any unmet precondition on
-    the deferred logits CE term raises loudly instead of silently falling back
-    to full-precision projection. resolve_loss_configuration already requires
-    that term to be plain CE.
+    select_implementation asks only for the deferred logits term under
+    frozen_head_precision and propagates the error, so an unmet precondition
+    never falls back to a full-precision projection. CE registers no options,
+    so there are none to reject.
     """
     precision = request.frozen_head_precision
-    if precision == "none":
-        return "frozen_head_precision is none"
-
     p = request.predictions
-    if p.plan.terms[group[0]].output != "logits":
-        # Auxiliary / intermediate terms (e.g. DFlash2 candidate selector) use
-        # ordinary token/reference implementations.
-        return "requires the deferred logits prediction term"
-
     if request.materialized:
         raise ValueError(
             "frozen_head_precision cannot run after logits are already "
@@ -80,32 +71,21 @@ def _quantized_frozen_head_support(request, group):
     if not fused_loss.triton_available(p.hidden.device):
         raise ImportError("frozen_head_precision requires Triton")
 
+    # quantized_frozen_head_ce_loss checks the shape alignment.
     major, minor = torch.cuda.get_device_capability(p.hidden.device)
-    vocab_size, hidden_size = weight.shape
     if precision in _NVFP4_MODES:
         if (major, minor) < (10, 0):
             raise ValueError(
                 f"frozen_head_precision={precision!r} requires Blackwell CUDA sm>=10.0, "
                 f"got sm_{major}{minor}"
             )
-        if vocab_size % 64 != 0 or hidden_size % 64 != 0:
-            raise ValueError(
-                f"frozen_head_precision={precision!r} requires vocab_size ({vocab_size}) "
-                f"and hidden_size ({hidden_size}) divisible by 64"
-            )
         # Missing FlashInfer fails at selection, before any kernel work.
         import flashinfer  # noqa: F401
-    else:
-        if (major, minor) < (8, 9):
-            raise ValueError(
-                f"frozen_head_precision='fp8' requires Ada/Hopper/Blackwell CUDA sm>=8.9, "
-                f"got sm_{major}{minor}"
-            )
-        if vocab_size % 16 != 0 or hidden_size % 16 != 0:
-            raise ValueError(
-                f"frozen_head_precision='fp8' requires vocab_size ({vocab_size}) "
-                f"and hidden_size ({hidden_size}) divisible by 16"
-            )
+    elif (major, minor) < (8, 9):
+        raise ValueError(
+            f"frozen_head_precision='fp8' requires Ada/Hopper/Blackwell CUDA sm>=8.9, "
+            f"got sm_{major}{minor}"
+        )
     return None
 
 
@@ -115,13 +95,10 @@ def _quantized_frozen_head_support(request, group):
     priority=20,
     losses=("ce",),
     auto=True,
+    quantizes_frozen_head=True,
 )
 def quantized_frozen_head_ce(request, group):
     """Project a frozen linear head in FP8/NVFP4 and compute CE (+ optional top-k)."""
-    from specforge.losses._quantized_frozen_head_triton import (
-        quantized_frozen_head_ce_loss,
-    )
-
     index = group[0]
     p = request.predictions
     weight, _ = p.projection.weight_and_bias()

@@ -1,7 +1,9 @@
 """Tests for opt-in quantized frozen LM-head CE (FP8 and Blackwell NVFP4)."""
 
+import importlib.util
 import unittest
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -9,7 +11,19 @@ import torch.nn.functional as F
 
 from specforge.algorithms.objectives import build_objective_model
 from specforge.algorithms.objectives.execution_options import LossExecution
+from specforge.algorithms.objectives.implementations.registry import (
+    _IMPLEMENTATIONS,
+    ExecutionRequest,
+    TermInputs,
+    compute_loss,
+    implementation_registrations,
+    register_implementation,
+    select_implementation,
+)
+from specforge.algorithms.objectives.losses import LossContext, TokenLoss
+from specforge.algorithms.objectives.plan import LossPlan, LossTerm
 from specforge.config.schema import LossConfig
+from specforge.losses.quantized_frozen_head import quantized_frozen_head_ce_loss
 from specforge.modeling import build_draft_model
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
 
@@ -41,6 +55,53 @@ def _e4m3_bytes(values):
 def _rounds_either_way(encode, values):
     """Values on a rounding boundary, where last-bit differences may flip the result."""
     return encode(values * (1 - 1e-5)) != encode(values * (1 + 1e-5))
+
+
+def _run_with_bf16_reference(precision, rows, top_k):
+    """Back-propagate the same upstream gradients through the quantized loss and
+    BF16 F.linear + F.cross_entropy."""
+    hidden_size, vocab_size = 128, 256
+    hidden = (
+        torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.5
+    ).requires_grad_()
+    weight = (
+        torch.randn(vocab_size, hidden_size, device="cuda", dtype=torch.bfloat16) * 0.1
+    )
+    targets = torch.randint(0, vocab_size, (rows,), device="cuda")
+
+    ce, topv, topi, pred = quantized_frozen_head_ce_loss(
+        hidden, weight, targets, precision=precision, top_k=top_k
+    )
+    grad_ce = torch.randn_like(ce) / rows
+    if top_k:
+        grad_topv = torch.randn_like(topv) / (rows * top_k)
+        (ce * grad_ce).sum().add((topv * grad_topv).sum()).backward()
+    else:
+        (ce * grad_ce).sum().backward()
+
+    h_ref = hidden.detach().clone().requires_grad_()
+    logits_ref = F.linear(h_ref, weight).float()
+    ce_ref = F.cross_entropy(logits_ref, targets, reduction="none")
+    topv_ref = None
+    if top_k:
+        # Gather using the same selected top-k indices so near-tied Gaussian
+        # rank swaps do not conflate discontinuous argmax flips with kernel error.
+        topv_ref = logits_ref.gather(-1, topi)
+        (ce_ref * grad_ce).sum().add((topv_ref * grad_topv).sum()).backward()
+    else:
+        (ce_ref * grad_ce).sum().backward()
+    cos_dx = F.cosine_similarity(
+        hidden.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
+    ).item()
+    return SimpleNamespace(
+        ce=ce,
+        ce_ref=ce_ref.detach(),
+        topv=topv,
+        topv_ref=None if topv_ref is None else topv_ref.detach(),
+        pred=pred,
+        logits_ref=logits_ref.detach(),
+        cos_dx=cos_dx,
+    )
 
 
 def _identity_dflash2_config():
@@ -119,75 +180,29 @@ class LossExecutionOptionValidationTest(unittest.TestCase):
 )
 class QuantizedFrozenHeadFP8Test(unittest.TestCase):
     def tearDown(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            clear_quantized_head_cache,
-        )
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
 
-        clear_quantized_head_cache()
+        _WEIGHT_CACHE.clear()
 
     def test_fp8_loss_and_gradients_match_bf16_reference(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            quantized_frozen_head_ce_loss,
-        )
-
         torch.manual_seed(13)
         for rows, top_k in ((64, 0), (19, 8), (33, 3)):
             with self.subTest(rows=rows, top_k=top_k):
-                hidden_size, vocab_size = 128, 256
-                hidden = (
-                    torch.randn(rows, hidden_size, device="cuda", dtype=torch.bfloat16)
-                    * 0.5
-                ).requires_grad_()
-                weight = (
-                    torch.randn(
-                        vocab_size, hidden_size, device="cuda", dtype=torch.bfloat16
+                run = _run_with_bf16_reference("fp8", rows, top_k)
+                torch.testing.assert_close(run.ce, run.ce_ref, rtol=5e-2, atol=5e-2)
+                self.assertGreater(run.cos_dx, 0.995)
+                if top_k:
+                    torch.testing.assert_close(
+                        run.topv, run.topv_ref, rtol=8e-2, atol=8e-2
                     )
-                    * 0.1
-                )
-                targets = torch.randint(0, vocab_size, (rows,), device="cuda")
-
-                ce, topv, topi, pred = quantized_frozen_head_ce_loss(
-                    hidden, weight, targets, precision="fp8", top_k=top_k
-                )
-                grad_ce = torch.randn_like(ce) / rows
-                if top_k:
-                    grad_topv = torch.randn_like(topv) / (rows * top_k)
-                    (ce * grad_ce).sum().add((topv * grad_topv).sum()).backward()
-                else:
-                    (ce * grad_ce).sum().backward()
-
-                h_ref = hidden.detach().clone().requires_grad_()
-                logits_ref = F.linear(h_ref, weight).float()
-                ce_ref = F.cross_entropy(logits_ref, targets, reduction="none")
-                if top_k:
-                    # Gather using the same selected top-k indices so near-tied Gaussian
-                    # rank swaps do not conflate discontinuous argmax flips with kernel error.
-                    topv_ref = logits_ref.gather(-1, topi)
-                    (ce_ref * grad_ce).sum().add(
-                        (topv_ref * grad_topv).sum()
-                    ).backward()
-                else:
-                    (ce_ref * grad_ce).sum().backward()
-
-                torch.testing.assert_close(ce, ce_ref, rtol=5e-2, atol=5e-2)
-                cos_dx = F.cosine_similarity(
-                    hidden.grad.float().flatten(), h_ref.grad.float().flatten(), dim=0
-                ).item()
-                self.assertGreater(cos_dx, 0.995)
-                if top_k:
-                    torch.testing.assert_close(topv, topv_ref, rtol=8e-2, atol=8e-2)
                 self.assertGreater(
-                    (pred == logits_ref.argmax(-1)).float().mean().item(), 0.9
+                    (run.pred == run.logits_ref.argmax(-1)).float().mean().item(), 0.9
                 )
 
     def test_weight_cache_reuses_and_invalidates_on_inplace_reload(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            _WEIGHT_CACHE,
-            clear_quantized_head_cache,
-            quantized_frozen_head_ce_loss,
-        )
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
 
-        clear_quantized_head_cache()
+        _WEIGHT_CACHE.clear()
         torch.manual_seed(19)
         hidden = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16)
         weight = torch.randn(128, 64, device="cuda", dtype=torch.bfloat16)
@@ -210,13 +225,15 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             hidden, weight, targets, precision="fp8"
         )
         self.assertIsNot(_WEIGHT_CACHE[id(weight)], first_entry)
+        self.assertIs(_WEIGHT_CACHE[id(weight)].weight_ref, first_entry.weight_ref)
         self.assertGreater((ce3 - ce1).abs().max().item(), 0.1)
 
-    def test_objective_integration_and_loud_precondition_checks(self):
-        from specforge.losses._quantized_frozen_head_triton import (
-            quantized_frozen_head_ce_loss,
-        )
+        # The finalizer registered on first use still evicts the refreshed entry.
+        key = id(weight)
+        del weight
+        self.assertNotIn(key, _WEIGHT_CACHE)
 
+    def test_objective_integration_and_loud_precondition_checks(self):
         _, model_ref, runtime_ref, batch = _build_cuda_dflash2(precision="none")
         _, model_fp8, runtime_fp8, batch_fp8 = _build_cuda_dflash2(precision="fp8")
 
@@ -259,15 +276,11 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "identity LinearProjection"):
             rt_soft(b_soft, step=0, total_steps=10)
 
-        # Capability is validated before the 64-wide NVFP4 alignment requirement.
-        _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
-        error = (
-            "divisible by 64"
-            if torch.cuda.get_device_capability() >= (10, 0)
-            else "requires Blackwell"
-        )
-        with self.assertRaisesRegex(ValueError, error):
-            rt_nv4(b_nv4, step=0, total_steps=10)
+        # NVFP4 fails at selection before Blackwell.
+        if torch.cuda.get_device_capability() < (10, 0):
+            _, _, rt_nv4, b_nv4 = _build_cuda_dflash2(precision="nvfp4")
+            with self.assertRaisesRegex(ValueError, "requires Blackwell"):
+                rt_nv4(b_nv4, step=0, total_steps=10)
 
         # NVFP4 with valid alignment but missing flashinfer must fail loudly.
         with patch.dict("sys.modules", {"flashinfer": None}):
@@ -276,6 +289,50 @@ class QuantizedFrozenHeadFP8Test(unittest.TestCase):
             t64 = torch.randint(0, 128, (16,), device="cuda")
             with self.assertRaisesRegex(ModuleNotFoundError, "flashinfer"):
                 quantized_frozen_head_ce_loss(h64, w64, t64, precision="nvfp4")
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available()
+    and torch.cuda.get_device_capability() >= (10, 0)
+    and importlib.util.find_spec("flashinfer") is not None,
+    "NVFP4 quantized frozen head requires CUDA sm>=10.0 and FlashInfer",
+)
+class QuantizedFrozenHeadNVFP4Test(unittest.TestCase):
+    def tearDown(self):
+        from specforge.losses._quantized_frozen_head_triton import _WEIGHT_CACHE
+
+        _WEIGHT_CACHE.clear()
+
+    def test_nvfp4_loss_and_gradients_track_bf16_reference(self):
+        # E2M1 with an E4M3 scale per 16 elements rounds Gaussian data with ~10%
+        # relative RMS error, so these logits are off by ~0.08 (~14% of their
+        # std). A CPU emulation of the rounding over 200 seeds peaked at 0.37
+        # per-row CE error, 1% mean CE error, 0.41 top-k value error and 0.39
+        # reference-logit gap for the predicted token. The NVFP4 W^T in the
+        # nvfp4 backward keeps dx cosine >= 0.994; nvfp4_fwd's FP8 backward
+        # keeps >= 0.999. Not yet run on Blackwell.
+        torch.manual_seed(29)
+        for precision, min_cos_dx in (("nvfp4_fwd", 0.995), ("nvfp4", 0.985)):
+            for rows, top_k in ((64, 0), (19, 5), (135, 5)):
+                with self.subTest(precision=precision, rows=rows, top_k=top_k):
+                    run = _run_with_bf16_reference(precision, rows, top_k)
+                    torch.testing.assert_close(run.ce, run.ce_ref, rtol=0, atol=0.5)
+                    self.assertLess(
+                        ((run.ce.mean() - run.ce_ref.mean()) / run.ce_ref.mean())
+                        .abs()
+                        .item(),
+                        0.02,
+                    )
+                    self.assertGreater(run.cos_dx, min_cos_dx)
+                    if top_k:
+                        torch.testing.assert_close(
+                            run.topv, run.topv_ref, rtol=0, atol=0.6
+                        )
+                    # Near-ties flip the argmax, so require a near-best token.
+                    gap = run.logits_ref.max(-1).values - run.logits_ref.gather(
+                        -1, run.pred[:, None]
+                    ).squeeze(-1)
+                    self.assertLess(gap.max().item(), 0.6)
 
 
 @unittest.skipUnless(
@@ -386,8 +443,48 @@ class BlackwellNVFP4KernelsTest(unittest.TestCase):
 
 
 class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
-    def test_token_term_must_be_plain_ce_at_construction(self):
+    def test_loss_rejects_bad_inputs_before_loading_kernels(self):
+        inputs = {
+            "hidden": torch.zeros(2, 3, 64),
+            "weight": torch.zeros(128, 64),
+            "targets": torch.zeros(2, 3, dtype=torch.long),
+            "precision": "fp8",
+        }
+        for changed, error in (
+            ({"precision": "int4"}, "precision must be one of"),
+            ({"targets": torch.zeros(2, 2, dtype=torch.long)}, r"hidden.shape\[:-1\]"),
+            ({"weight": torch.zeros(128, 48)}, r"must equal weight.shape\[1\]"),
+            (
+                {
+                    "hidden": torch.zeros(0, 64),
+                    "targets": torch.zeros(0, dtype=torch.long),
+                },
+                "at least one row",
+            ),
+            ({"weight": torch.zeros(120, 64)}, "divisible by 16"),
+            ({"precision": "nvfp4", "weight": torch.zeros(96, 64)}, "divisible by 64"),
+            (
+                {
+                    "precision": "nvfp4_fwd",
+                    "hidden": torch.zeros(2, 3, 48),
+                    "weight": torch.zeros(128, 48),
+                },
+                "divisible by 64",
+            ),
+        ):
+            with (
+                self.subTest(error=error),
+                self.assertRaisesRegex(ValueError, error),
+            ):
+                quantized_frozen_head_ce_loss(**{**inputs, **changed})
+
+    def setUp(self):
+        # Register the built-ins before a test patches the registry.
+        implementation_registrations()
+
+    def test_token_loss_needs_a_frozen_head_implementation_at_construction(self):
         execution = {"frozen_head_precision": "fp8"}
+        kl = {"terms": {"token": {"kind": "kl"}}, "execution": execution}
         for architecture, loss, found in (
             # Domino's logits term is part of a joint base/final group.
             ("DominoDraftModel", {}, r"terms \['base', 'final'\]"),
@@ -396,9 +493,73 @@ class QuantizedFrozenHeadCPUValidationTest(unittest.TestCase):
         ):
             with self.subTest(architecture=architecture):
                 with self.assertRaisesRegex(
-                    ValueError, f"frozen_head_precision='fp8'.*{found}"
+                    ValueError, f"frozen_head_precision='fp8'.*'ce'.*{found}"
                 ):
                     build_runtime(architecture, loss={**loss, "execution": execution})
+        # Registering an implementation is enough to accept another loss.
+        with patch.dict(_IMPLEMENTATIONS):
+            register_implementation(
+                "test_quantized_kl",
+                supports=lambda request, group: None,
+                losses=("kl",),
+                quantizes_frozen_head=True,
+            )(lambda request, group: None)
+            build_runtime("DFlash2DraftModel", loss=kl)
+
+    def test_dispatch_reserves_the_logits_term_for_frozen_head_implementations(self):
+        labels = torch.tensor([[1], [3]])
+        weights = torch.ones_like(labels, dtype=torch.float32)
+        term = TermInputs(
+            TokenLoss("ce"), weights, weights, weights.sum(), LossContext(weights)
+        )
+        logits = torch.randn(2, 1, 5)
+        request = ExecutionRequest(
+            SimpleNamespace(
+                plan=LossPlan((LossTerm(), LossTerm("selector"))), projection=None
+            ),
+            (term, term),
+            labels,
+            None,
+            None,
+            {},
+            tensors={0: logits, 1: logits},
+            frozen_head_precision="fp8",
+        )
+        with patch.dict(_IMPLEMENTATIONS):
+            register_implementation(
+                "test_quantized",
+                supports=lambda request, group: None,
+                priority=100,
+                losses=("ce",),
+                quantizes_frozen_head=True,
+            )(lambda request, group: None)
+            self.assertEqual(
+                select_implementation(request, (0,), fused=None).name,
+                "test_quantized",
+            )
+            # The selector term and an unquantized run select as usual.
+            self.assertEqual(
+                select_implementation(request, (1,), fused=None).name, "reference"
+            )
+            unquantized = replace(request, frozen_head_precision="none")
+            self.assertEqual(
+                select_implementation(unquantized, (0,), fused=None).name,
+                "reference",
+            )
+            # Empty ranks resolve the quantized kernel but evaluate the reference.
+            empty_term = replace(term, mask=weights[:0], weights=weights[:0])
+            empty = replace(
+                request,
+                terms=(empty_term, empty_term),
+                labels=labels[:0],
+                tensors={0: logits[:0], 1: logits[:0]},
+            )
+            self.assertEqual(compute_loss(empty, (0,), fused=None).numerators[0], 0)
+            kl = replace(request, terms=(replace(term, loss=TokenLoss("kl")), term))
+            with self.assertRaisesRegex(
+                ValueError, r"frozen_head_precision='fp8' has no implementation.*\(kl\)"
+            ):
+                select_implementation(kl, (0,), fused=None)
 
     def test_cpu_request_fails_loudly(self):
         cfg = _identity_dflash2_config()
