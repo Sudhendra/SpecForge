@@ -44,23 +44,71 @@ def _fp8_scales():
     return DelayedFP8Scales([state], [shared]), state, shared
 
 
+class _StandInScales:
+    """Local maxima the test sets; saturation is the largest pooled one."""
+
+    def __init__(self, maxima):
+        self.local = torch.tensor(maxima)
+        self.updates = 0
+
+    def maxima(self):
+        return self.local.clone()
+
+    def saturation(self, maxima):
+        return maxima.amax()
+
+    def update(self, maxima):
+        self.updates += 1
+
+
 def _pool_maxima(rank, world, out_dir):
     scales, state, shared = _fp8_scales()
     runner, window = _runner(scales)
     state.ax[0] = 448 * (rank + 1)
     state.aw[1] = 448 * (world - rank)
     shared.ax[2] = 448 * (rank + 3)
-    run_window(runner, window, StepContext(accumulation_steps=1))
-    return state.sx.item(), state.sw.item(), shared.sx.item(), state.scale_epoch
+    metrics = run_window(runner, window, StepContext(accumulation_steps=1))
+    return (
+        state.sx.item(),
+        state.sw.item(),
+        shared.sx.item(),
+        state.scale_epoch,
+        metrics.materialize()["fp8/max_saturation"],
+    )
 
 
 class DelayedScalesTest(unittest.TestCase):
+    def test_step_reports_saturation_and_refuses_a_non_finite_maximum(self):
+        scales = _StandInScales([0.5, 2.0])
+        runner, window = _runner(scales)
+        metrics = run_window(runner, window, StepContext(accumulation_steps=1))
+        self.assertEqual(metrics.materialize()["fp8/max_saturation"], 2.0)
+        self.assertEqual(scales.updates, 1)
+        for value in (float("inf"), float("nan")):
+            with self.subTest(maximum=value):
+                scales = _StandInScales([0.5, value])
+                runner, window = _runner(scales)
+                with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+                    run_window(runner, window, StepContext(accumulation_steps=1))
+                self.assertEqual(scales.updates, 0)
+
+    @requires_triton
+    def test_saturation_is_the_maximum_over_the_range_its_scale_covers(self):
+        scales, state, shared = _fp8_scales()
+        state.sx.fill_(0.5)
+        maxima = torch.zeros(4)
+        maxima[0] = 448
+        maxima[3] = 0.5
+        self.assertEqual(scales.saturation(maxima).item(), 2.0)
+        maxima[1] = float("inf")
+        self.assertFalse(scales.saturation(maxima).isfinite())
+
     @requires_triton
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"
     )
     def test_optimizer_step_pools_each_maximum_across_ranks(self):
-        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1)] * 2)
+        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1, 1792)] * 2)
 
     @requires_triton
     def test_evaluation_and_resume_preserve_training_scales(self):

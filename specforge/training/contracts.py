@@ -323,9 +323,15 @@ class ProgramSpec:
 
 
 class DelayedScales(Protocol):
-    """Local scaling history. The runner pools maxima across ranks after each update."""
+    """Local scaling history. The runner pools maxima across ranks after each update.
+
+    ``saturation`` is the largest pooled maximum over the range its current
+    scale covers: above 1, the step clamped values.
+    """
 
     def maxima(self) -> torch.Tensor: ...
+
+    def saturation(self, maxima: torch.Tensor) -> torch.Tensor: ...
 
     def update(self, maxima: torch.Tensor) -> None: ...
 

@@ -622,8 +622,18 @@ class DataParallelRunner:
         # place, so the runner starts no window on top of its gradients.
         self._pending = None
         try:
+            saturation = None
             if self._scales is not None:
-                self._scales.update(self.reduce_max(self._scales.maxima()))
+                maxima = self.reduce_max(self._scales.maxima())
+                # One host read. Every rank holds the same pooled maxima, so a
+                # non-finite one raises on all of them before it becomes a scale.
+                saturation = self._scales.saturation(maxima).item()
+                if not math.isfinite(saturation):
+                    raise FloatingPointError(
+                        "delayed scaling pooled a non-finite activation, weight "
+                        "or gradient maximum"
+                    )
+                self._scales.update(maxima)
             post_metrics = self._apply_after_step_statistics(window.after_step_totals)
         except BaseException as error:
             self._broken = f"{type(error).__name__}: {error}"
@@ -645,6 +655,8 @@ class DataParallelRunner:
                 else float(grad_norm)
             )
         metrics.update(self.backend.learning_rate_metrics())
+        if saturation is not None:
+            metrics["fp8/max_saturation"] = saturation
         overlap = sorted(metrics.keys() & post_metrics.keys())
         if overlap:
             self._broken = f"ValueError: duplicate post-step metrics {overlap}"

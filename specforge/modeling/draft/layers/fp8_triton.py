@@ -645,6 +645,15 @@ class DelayedFP8Scales:
         """Pack all local maxima for a single cross-rank reduction."""
         return torch.stack([buckets for _, buckets in self._pairs()]).amax(dim=1)
 
+    def saturation(self, maxima: Tensor) -> Tensor:
+        """Largest pooled maximum over the range its current scale covers.
+
+        Above 1, the last step clamped values to the FP8 range. Non-finite when
+        a maximum is.
+        """
+        scales = torch.stack([scale for scale, _ in self._pairs()])
+        return (maxima / (scales * _FP8_E4M3_MAX)).amax()
+
     @torch.no_grad()
     def update(self, maxima: Tensor) -> None:
         """Apply pooled maxima, keeping the previous scale for inactive projections."""
