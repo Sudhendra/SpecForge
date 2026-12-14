@@ -200,7 +200,7 @@ class DataParallelRunner:
         self._unwrapped: TrainingProgram = (
             program.module if isinstance(program, DistributedDataParallel) else program
         )
-        self._scales = getattr(self._unwrapped, "delayed_scales", None)
+        self._scales = self._unwrapped.delayed_scales
         self._ratio_totals: Dict[str, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._sum_totals: Dict[str, torch.Tensor] = {}
         self._after_step_totals: Dict[str, torch.Tensor] = {}
@@ -356,7 +356,8 @@ class DataParallelRunner:
 
     def load_resume(self, state: Mapping[str, Any]) -> None:
         self.backend.load_state_dict(state)
-        if self._scales is not None and "delayed_scales" in state:
+        # A weights-only step-0 checkpoint restores an empty rank state.
+        if self._scales is not None and state:
             self._scales.load_state_dict(state["delayed_scales"])
 
     def agree(self, error: Optional[str], *, value: Any = None) -> None:

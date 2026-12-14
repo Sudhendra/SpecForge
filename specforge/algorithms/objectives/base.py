@@ -451,7 +451,7 @@ class ObjectiveModel(nn.Module):
 
     @property
     def delayed_scales(self):
-        return getattr(self.draft_model, "delayed_scales", None)
+        return self.draft_model.delayed_scales
 
     def kernel_record(self):
         """The loss kernels resolved so far, by the group they compute."""

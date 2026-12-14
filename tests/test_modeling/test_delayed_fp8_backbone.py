@@ -3,6 +3,7 @@
 import copy
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -10,20 +11,8 @@ from torch import nn
 
 from specforge.algorithms.objectives import build_objective_model
 from specforge.modeling import build_draft_model
-from specforge.modeling.draft.layers.fp8_triton import (
-    DelayedFP8State,
-    _delayed_quant_fp8,
-    _SharedInputScale,
-    collect_fp8_states,
-    delayed_fp8_linear,
-    delayed_fp8_multi_linear,
-    fused_swiglu_down_fp8,
-    step_fp8_scales,
-)
-from specforge.modeling.draft.layers.kernels import (
-    configure_kernels,
-    fp8_backbone_enabled,
-)
+from specforge.modeling.draft.fp8_backbone import configure_fp8_backbone
+from specforge.modeling.draft.layers.kernels import configure_kernels
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
 
 
@@ -49,11 +38,34 @@ class DelayedFP8CPUValidationTest(unittest.TestCase):
     def test_cpu_and_unaligned_configurations_fail_loudly(self):
         cfg = _dflash2_aligned_config()
         model = build_draft_model(cfg, dtype=torch.bfloat16)
-        self.assertFalse(fp8_backbone_enabled(model))
+        self.assertIsNone(model.delayed_scales)
         with self.assertRaisesRegex(ValueError, "CUDA FP16/BF16"):
-            configure_kernels(model, fp8_backbone=True)
+            configure_fp8_backbone(model)
         with self.assertRaisesRegex(ValueError, "at least one"):
-            configure_kernels(nn.Linear(32, 32), fp8_backbone=True)
+            configure_fp8_backbone(nn.Linear(32, 32))
+
+    def test_drafts_it_would_only_partly_cover_are_refused(self):
+        from tests.test_config.test_draft_mtp_spec import mtp_config
+        from tests.test_modeling.test_canonical_dflash_layouts import mla
+        from tests.test_modeling.test_canonical_eagle3 import (
+            model_config as eagle_config,
+        )
+        from tests.test_runtime.test_canonical_training import moe_draft_config
+
+        for config, uncovered in (
+            (mla(_dflash2_aligned_config()), "MLAAttention"),
+            (moe_draft_config(), "MoEFFN"),
+            (mtp_config(), "MTPInputFusion"),
+            # The cached EAGLE rollout projects Q/K/V outside GQAAttention.forward.
+            (eagle_config(), "AuxiliaryFeatureProjection, EagleDecoderStage"),
+        ):
+            with self.subTest(architecture=config.architecture, uncovered=uncovered):
+                model = build_draft_model(config)
+                with self.assertRaisesRegex(
+                    ValueError, f"no FP8 path for {uncovered};"
+                ):
+                    configure_fp8_backbone(model)
+                self.assertIsNone(model.delayed_scales)
 
 
 @unittest.skipUnless(
@@ -61,7 +73,13 @@ class DelayedFP8CPUValidationTest(unittest.TestCase):
     "Delayed-scale FP8 backbone requires CUDA sm>=8.9",
 )
 class DelayedFP8BackboneCUDATest(unittest.TestCase):
+    # The kernels module requires Triton, so these tests import it themselves.
     def test_quantized_transpose_matches_every_lane_including_padding(self):
+        from specforge.modeling.draft.layers.fp8_triton import (
+            DelayedFP8State,
+            _delayed_quant_fp8,
+        )
+
         for rows, cols in ((64, 128), (19, 64), (129, 256)):
             with self.subTest(rows=rows, cols=cols):
                 x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
@@ -71,6 +89,11 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                 self.assertEqual(q[rows:].float().count_nonzero().item(), 0)
 
     def test_delayed_fp8_linear_parity_bias_and_dead_dx_skip(self):
+        from specforge.modeling.draft.layers.fp8_triton import (
+            DelayedFP8State,
+            delayed_fp8_linear,
+        )
+
         torch.manual_seed(101)
         for rows, use_bias, req_x_grad in (
             (64, False, True),
@@ -123,6 +146,13 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                     )
 
     def test_delayed_fp8_multi_linear_and_fused_swiglu_down_parity(self):
+        from specforge.modeling.draft.layers.fp8_triton import (
+            DelayedFP8State,
+            _SharedInputScale,
+            delayed_fp8_multi_linear,
+            fused_swiglu_down_fp8,
+        )
+
         torch.manual_seed(107)
         rows, hidden_size, inter_size = 23, 128, 256
         gate_proj = nn.Linear(
@@ -181,7 +211,31 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
             ).item()
             self.assertGreater(cos, 0.99, msg=f"{name} grad cos={cos}")
 
+    def test_no_grad_forward_skips_the_transposed_copies(self):
+        from specforge.modeling.draft.layers import fp8_triton
+
+        lin = nn.Linear(64, 64, bias=False, device="cuda", dtype=torch.bfloat16)
+        state = fp8_triton.DelayedFP8State("cuda")
+        x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        with patch.object(
+            fp8_triton, "_delayed_quant_fp8", wraps=fp8_triton._delayed_quant_fp8
+        ) as quantize:
+            with torch.no_grad():
+                fp8_triton.delayed_fp8_linear(x, lin, state)
+            self.assertEqual(
+                [call.kwargs["need_t"] for call in quantize.call_args_list],
+                [False, False],
+            )
+            fp8_triton.delayed_fp8_linear(x, lin, state).sum().backward()
+        self.assertIsNotNone(lin.weight.grad)
+        self.assertIsNotNone(x.grad)
+
     def test_weight_cache_reuse_across_accum_and_invalidation_on_step(self):
+        from specforge.modeling.draft.layers.fp8_triton import (
+            DelayedFP8State,
+            delayed_fp8_linear,
+        )
+
         torch.manual_seed(113)
         lin = nn.Linear(64, 64, bias=False, device="cuda", dtype=torch.bfloat16)
         opt = torch.optim.AdamW(lin.parameters(), lr=1e-2)
@@ -223,12 +277,12 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
             use_fused_conv=True,
             use_fused_qknorm_rope=True,
             use_fused_rmsnorm=True,
-            fp8_backbone=True,
         )
-        self.assertTrue(fp8_backbone_enabled(model_fp8))
-        states, shared = collect_fp8_states(model_fp8)
-        self.assertGreater(len(states), 0)
-        self.assertGreater(len(shared), 0)
+        configure_fp8_backbone(model_fp8)
+        self.assertIsNone(model_bf16.delayed_scales)
+        scales = model_fp8.delayed_scales
+        self.assertGreater(len(scales.states), 0)
+        self.assertGreater(len(scales.shared), 0)
 
         # State dict keys must be 100% identical to BF16 model.
         self.assertEqual(
@@ -275,8 +329,7 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
             res_f = rt_fp8(batch, step=step, total_steps=10)
             res_f.loss.backward()
             opt_fp8.step()
-            updated = step_fp8_scales(model_fp8)
-            self.assertEqual(updated, len(states))
+            scales.update(scales.maxima())
             self.assertTrue(torch.isfinite(res_f.loss))
             ce_fp8.append(
                 (res_f.ratios["ce_loss"][0] / res_f.ratios["ce_loss"][1]).item()
@@ -293,9 +346,6 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
         self.assertEqual(
             set(model_fp8.state_dict().keys()), set(model_bf16.state_dict().keys())
         )
-        # Disabling fp8_backbone clears all attached bundles cleanly.
-        configure_kernels(model_fp8, fp8_backbone=False)
-        self.assertFalse(fp8_backbone_enabled(model_fp8))
 
 
 if __name__ == "__main__":

@@ -96,102 +96,6 @@ def adopt_recorded_qknorm_rope(model, enabled: bool) -> bool:
     return fused_qknorm_rope_enabled(model)
 
 
-def fp8_backbone_enabled(model) -> bool:
-    """Return whether delayed-scale FP8 backbone projections are enabled on ``model``."""
-    return getattr(model, "delayed_scales", None) is not None
-
-
-def _configure_fp8_backbone(model, *, enabled: bool) -> bool:
-    from ..models.target_features import TargetFeatureFusion
-
-    attentions = [m for m in model.modules() if isinstance(m, GQAAttention)]
-    ffns = [m for m in model.modules() if isinstance(m, DenseFFN)]
-    fusions = [m for m in model.modules() if isinstance(m, TargetFeatureFusion)]
-
-    if not enabled:
-        model.delayed_scales = None
-        for module in (*attentions, *ffns, *fusions):
-            module._fp8_bundle = None
-        return False
-
-    if not attentions and not ffns and not fusions:
-        raise ValueError(
-            "fp8_backbone requires at least one GQAAttention, DenseFFN, or "
-            "TargetFeatureFusion module"
-        )
-
-    linears = []
-    for attn in attentions:
-        linears.extend((attn.q_proj, attn.k_proj, attn.v_proj, attn.o_proj))
-    for ffn in ffns:
-        linears.extend((ffn.gate_proj, ffn.up_proj, ffn.down_proj))
-    for fusion in fusions:
-        linears.append(fusion.fc)
-
-    devices = set()
-    for linear in linears:
-        weight = linear.weight
-        if not weight.is_cuda or weight.dtype not in (torch.float16, torch.bfloat16):
-            raise ValueError("fp8_backbone requires CUDA FP16/BF16 backbone weights")
-        if hasattr(weight, "_local_tensor"):
-            raise ValueError(
-                "fp8_backbone requires unsharded linear weights (keep layers in _no_split_modules)"
-            )
-        out_features, in_features = weight.shape
-        if out_features % 16 != 0 or in_features % 16 != 0:
-            raise ValueError(
-                "fp8_backbone requires linear dimensions divisible by 16, "
-                f"got ({out_features}, {in_features})"
-            )
-        devices.add(weight.device)
-
-    for device in devices:
-        major, minor = torch.cuda.get_device_capability(device)
-        if (major, minor) < (8, 9):
-            raise ValueError(
-                f"fp8_backbone requires Ada/Hopper/Blackwell CUDA sm>=8.9, got sm_{major}{minor}"
-            )
-
-    from .fp8_triton import DelayedFP8Scales, DelayedFP8State, _SharedInputScale, triton
-
-    if triton is None:
-        raise ImportError("fp8_backbone requires Triton")
-
-    for attn in attentions:
-        dev = attn.q_proj.weight.device
-        attn._fp8_bundle = (
-            _SharedInputScale.create(dev),
-            _SharedInputScale.create(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-        )
-    for ffn in ffns:
-        dev = ffn.gate_proj.weight.device
-        ffn._fp8_bundle = (
-            _SharedInputScale.create(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-            DelayedFP8State(dev),
-        )
-    for fusion in fusions:
-        dev = fusion.fc.weight.device
-        fusion._fp8_bundle = (DelayedFP8State(dev),)
-
-    model.delayed_scales = DelayedFP8Scales(model)
-
-    logging.getLogger(__name__).info(
-        "Delayed-scale FP8 backbone enabled (%d attention, %d FFN, %d fusion modules)",
-        len(attentions),
-        len(ffns),
-        len(fusions),
-    )
-    return True
-
-
 def configure_kernels(
     model,
     *,
@@ -199,7 +103,6 @@ def configure_kernels(
     use_fused_conv=None,
     use_fused_qknorm_rope=None,
     use_fused_rmsnorm=False,
-    fp8_backbone=False,
 ):
     """Select the optional kernels of a built draft.
 
@@ -218,7 +121,6 @@ def configure_kernels(
             False keeps the eager path.
         use_fused_rmsnorm: Use Triton for weighted RMSNorm and the fused
             residual add, independently of Liger's SwiGLU.
-        fp8_backbone: Enable delayed-scaling FP8 projections in supported layers.
 
     Returns:
         Whether the grouped convolutions use the Triton kernel.
@@ -288,8 +190,6 @@ def configure_kernels(
                 else ""
             ),
         )
-
-    _configure_fp8_backbone(model, enabled=fp8_backbone)
 
     if use_fused_rmsnorm:
         from .kernels_triton import _MAX_NORM_HIDDEN, triton

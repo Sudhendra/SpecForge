@@ -1,15 +1,11 @@
 """Delayed scales travel with training state and are pooled by the runner."""
 
+import importlib.util
 import unittest
 
 import torch
 import torch.distributed as dist
 
-from specforge.modeling.draft.layers.fp8_triton import (
-    DelayedFP8Scales,
-    DelayedFP8State,
-    _SharedInputScale,
-)
 from specforge.runtime.contracts import TrainBatch
 from specforge.training.backend import FSDPTrainingBackend, ParallelConfig
 from specforge.training.contracts import StepContext
@@ -19,42 +15,57 @@ from specforge.training.runner import DataParallelRunner
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
 from tests.test_runtime._fixtures import spawn_gloo
 
+requires_triton = unittest.skipUnless(
+    importlib.util.find_spec("triton"), "the FP8 kernels module requires Triton"
+)
 
-def _runner():
+
+def _runner(scales):
     cfg, runtime = build_runtime("DFlash2DraftModel")
-    # Record the same scale buffers as the CUDA projections, leaving the
-    # actual forward on the CPU so we can also exercise Gloo.
-    state = DelayedFP8State("cpu")
-    shared = _SharedInputScale.create("cpu")
-    draft = runtime.draft_model
-    draft._fp8_bundle = (state, shared)
-    draft.delayed_scales = DelayedFP8Scales(draft)
+    runtime.draft_model.delayed_scales = scales
     backend = FSDPTrainingBackend(ParallelConfig())
     backend.prepare_model(runtime, wrap=False)
     backend.set_optimizer(torch.optim.SGD(runtime.parameters(), lr=0.0))
     runner = DataParallelRunner(runtime, backend, program_spec(runtime))
-    return runner, state, shared, cfg
+    return runner, [TrainBatch(["s"], "dflash2", training_batch(cfg))]
+
+
+def _fp8_scales():
+    # The CUDA projections' scale buffers, on the CPU: the forward stays eager,
+    # so Gloo can pool them.
+    from specforge.modeling.draft.layers.fp8_triton import (
+        DelayedFP8Scales,
+        DelayedFP8State,
+        _SharedInputScale,
+    )
+
+    state = DelayedFP8State("cpu")
+    shared = _SharedInputScale.create("cpu")
+    return DelayedFP8Scales([state], [shared]), state, shared
 
 
 def _pool_maxima(rank, world, out_dir):
-    runner, state, shared, cfg = _runner()
+    scales, state, shared = _fp8_scales()
+    runner, window = _runner(scales)
     state.ax[0] = 448 * (rank + 1)
     state.aw[1] = 448 * (world - rank)
     shared.ax[2] = 448 * (rank + 3)
-    window = [TrainBatch(["s"], "dflash2", training_batch(cfg))]
     run_window(runner, window, StepContext(accumulation_steps=1))
     return state.sx.item(), state.sw.item(), shared.sx.item(), state.scale_epoch
 
 
 class DelayedScalesTest(unittest.TestCase):
+    @requires_triton
     @unittest.skipUnless(
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"
     )
     def test_optimizer_step_pools_each_maximum_across_ranks(self):
         self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1)] * 2)
 
+    @requires_triton
     def test_evaluation_and_resume_preserve_training_scales(self):
-        runner, state, shared, _ = _runner()
+        scales, state, shared = _fp8_scales()
+        runner, _ = _runner(scales)
         state.fwd_initialized = shared.initialized = True
         state.ax[0] = 448
         state.ag[2] = 896
@@ -66,7 +77,6 @@ class DelayedScalesTest(unittest.TestCase):
                 state.bwd_initialized = True
                 state.sw.fill_(42)
                 raise RuntimeError("interrupted")
-        scales = runner.program.delayed_scales
         scales.update(scales.maxima())
         self.assertEqual(state.sx, 1)
         self.assertEqual(state.sg, 2)
@@ -75,7 +85,8 @@ class DelayedScalesTest(unittest.TestCase):
         saved = runner.checkpoint_state()
         self.assertFalse(any("delayed_scales" in k for k in saved.draft))
         state.sx.zero_()
-        resumed, restored, inputs, _ = _runner()
+        restored_scales, restored, inputs = _fp8_scales()
+        resumed, _ = _runner(restored_scales)
         resumed.load_resume(saved.rank)
         self.assertTrue(restored.fwd_initialized)
         self.assertFalse(restored.bwd_initialized)
@@ -84,3 +95,6 @@ class DelayedScalesTest(unittest.TestCase):
         self.assertEqual(restored.sx, 1)
         self.assertEqual(restored.sg, 2)
         self.assertAlmostEqual(inputs.sx.item(), 3, places=6)
+        # A weights-only step-0 checkpoint has no rank state to restore.
+        resumed.load_resume({})
+        self.assertEqual(restored.sx, 1)

@@ -58,17 +58,9 @@ class DenseFFN(nn.Module):
                 (st_gate, st_up),
                 shared_x,
             )
-            if (
-                self.config.hidden_act in ("silu", "swish")
-                and self.down_proj.bias is None
-            ):
+            if self.config.hidden_act in ("silu", "swish"):
                 return fused_swiglu_down_fp8(gate, up, self.down_proj, st_down)
-            activated = (
-                self.liger_swiglu(gate, up)
-                if self.liger_swiglu is not None
-                else self.act_fn(gate) * up
-            )
-            return delayed_fp8_linear(activated, self.down_proj, st_down)
+            return delayed_fp8_linear(self.act_fn(gate) * up, self.down_proj, st_down)
         gate, up = self.gate_proj(hidden), self.up_proj(hidden)
         activated = (
             self.liger_swiglu(gate, up)
