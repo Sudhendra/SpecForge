@@ -14,6 +14,8 @@ from specforge.modeling import build_draft_model
 from specforge.modeling.draft.fp8_backbone import configure_fp8_backbone
 from specforge.modeling.draft.layers.kernels import configure_kernels
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
+from tests.test_modeling.test_canonical_dflash import count_layer_calls
+from tests.test_modeling.test_canonical_dflash2 import model_inputs
 
 
 def _dflash2_aligned_config():
@@ -256,6 +258,41 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
         opt.zero_grad()
         delayed_fp8_linear(x, lin, state).sum().backward()
         self.assertIsNot(state._wq_cache, cached_wq)
+
+    def test_activation_checkpointing_recomputes_with_the_same_scales(self):
+        # Recompute quantizes with the scales the first forward set, and its
+        # maxima are a max over the same values again.
+        torch.manual_seed(131)
+        cfg = _dflash2_aligned_config()
+        plain = build_draft_model(cfg, device="cuda", dtype=torch.bfloat16)
+        checkpointed = copy.deepcopy(plain)
+        checkpointed.gradient_checkpointing_enable()
+        calls = count_layer_calls(checkpointed)
+        args, _ = model_inputs(cfg, device="cuda", dtype=torch.bfloat16)
+        outputs = []
+        for model in (plain, checkpointed):
+            configure_fp8_backbone(model)
+            outputs.append(model(*args).logits)
+        grad = torch.randn_like(outputs[0])
+        for output in outputs:
+            output.backward(grad)
+
+        self.assertEqual(calls, [2] * checkpointed.backbone.num_layers)
+        torch.testing.assert_close(outputs[1], outputs[0], rtol=0, atol=0)
+        checkpointed_parameters = dict(checkpointed.named_parameters())
+        for name, parameter in plain.named_parameters():
+            other = checkpointed_parameters[name]
+            self.assertEqual(parameter.grad is None, other.grad is None, name)
+            if parameter.grad is not None:
+                torch.testing.assert_close(
+                    other.grad, parameter.grad, rtol=0, atol=0, msg=name
+                )
+        torch.testing.assert_close(
+            checkpointed.delayed_scales.maxima(),
+            plain.delayed_scales.maxima(),
+            rtol=0,
+            atol=0,
+        )
 
     def test_full_three_pr_stack_state_dict_parity_and_training_convergence(self):
         torch.manual_seed(127)

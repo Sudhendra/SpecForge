@@ -396,8 +396,8 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, *grad_outs: Tensor):
-        xqt = ctx.saved_tensors[0]
-        wqts = ctx.saved_tensors[1:]
+        # Unpack once: activation checkpointing allows a single unpack.
+        xqt, *wqts = ctx.saved_tensors
         shared_x = ctx.shared_x
         states = ctx.states
         need_dx = ctx.needs_input_grad[0]
