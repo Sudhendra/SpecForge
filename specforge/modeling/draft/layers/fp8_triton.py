@@ -649,15 +649,24 @@ class DelayedFP8Scales:
 
     @torch.no_grad()
     def update(self, maxima: Tensor) -> None:
-        """Apply pooled maxima, keeping the previous scale for inactive projections."""
+        """Apply pooled maxima, keeping the previous scale for inactive projections.
+
+        A pooled maximum also marks its scale set, so a rank that has not yet
+        used it keeps the pooled scale instead of setting its own.
+        """
+        active = maxima > 0.0
         updated = torch.where(
-            maxima > 0.0,
+            active,
             maxima.clamp(min=_MIN_SCALE_AMAX) * (1.0 / _FP8_E4M3_MAX),
             torch.stack([scale.value for scale in self.scales]),
         )
-        for scale, value in zip(self.scales, updated.unbind(), strict=True):
+        for scale, value, pooled in zip(
+            self.scales, updated.unbind(), active.tolist(), strict=True
+        ):
             scale.value.copy_(value)
             scale.amax.zero_()
+            if pooled:
+                scale.initialized = True
         for weight in self.weights:
             weight.clear_cache()
 

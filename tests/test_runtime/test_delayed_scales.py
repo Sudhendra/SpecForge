@@ -74,12 +74,15 @@ def _pool_maxima(rank, world, out_dir):
     runner, window = _runner(scales)
     inputs.amax[0] = 448 * (rank + 1)
     weight.amax[1] = 448 * (world - rank)
-    gradient.amax[2] = 448 * (rank + 3)
+    # Only the first rank ran the projection whose gradient this scales.
+    if rank == 0:
+        gradient.amax[2] = 448 * 4
     metrics = run_window(runner, window, StepContext(accumulation_steps=1))
     return (
         inputs.value.item(),
         weight.value.item(),
         gradient.value.item(),
+        gradient.initialized,
         metrics.materialize()["fp8/max_saturation"],
     )
 
@@ -141,7 +144,20 @@ class DelayedScalesTest(unittest.TestCase):
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"
     )
     def test_optimizer_step_pools_each_maximum_across_ranks(self):
-        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1792)] * 2)
+        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, True, 1792)] * 2)
+
+    @requires_triton
+    def test_a_pooled_maximum_sets_a_scale_this_rank_has_not_used(self):
+        scales, inputs, weight, gradient = _fp8_scales()
+        # Pooled from another rank: nothing here has been used yet.
+        maxima = torch.zeros(3)
+        maxima[scales.scales.index(inputs)] = 896
+        scales.update(maxima)
+        self.assertTrue(inputs.initialized)
+        self.assertEqual(inputs.value, 2)
+        # A scale no rank used still waits for its first use.
+        self.assertFalse(weight.initialized)
+        self.assertFalse(gradient.initialized)
 
     @requires_triton
     def test_evaluation_and_resume_preserve_training_scales(self):
@@ -167,7 +183,7 @@ class DelayedScalesTest(unittest.TestCase):
         restored_scales, *restored = _fp8_scales()
         resumed, _ = _runner(restored_scales)
         resumed.load_resume(saved.rank)
-        self.assertEqual([s.initialized for s in restored], [True, False, False])
+        self.assertEqual([s.initialized for s in restored], [True, False, True])
         torch.testing.assert_close(
             torch.stack([s.value for s in restored]), torch.tensor([1, 1 / 448, 2])
         )
