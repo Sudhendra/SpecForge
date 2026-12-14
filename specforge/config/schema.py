@@ -300,12 +300,22 @@ class ModelConfig(StrictConfigModel):
     #: ``true`` fails when it cannot be used; ``false`` keeps the eager one.
     use_fused_conv: Optional[bool] = None
     #: Triton kernel fusing head-wise RMSNorm, full-head non-interleaved RoPE,
-    #: and layout transpose in GQA/MHA attention. ``None`` (auto) enables it on
-    #: CUDA/ROCm FP16/BF16 when supported; ``true`` fails when unsupported;
-    #: ``false`` keeps the eager path.
+    #: and layout transpose in GQA/MHA attention. On by default: ``None`` (auto)
+    #: uses it on CUDA/ROCm FP16/BF16 attentions that support it; ``true`` fails
+    #: when unsupported; ``false`` keeps the eager path. It differs from eager
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
     use_fused_qknorm_rope: Optional[bool] = None
     #: Enable Triton RMSNorm and residual Add+RMSNorm independently of Liger.
     use_fused_rmsnorm: bool = False
+    #: Split block attention into a context-only FlexAttention pass and a
+    #: Triton intra-block merge. On by default: ``None`` (auto) uses it when
+    #: ``training.attention_backend`` is ``flex_attention``, ``flex_flash`` or
+    #: ``usp`` with a Flex local backend on CUDA/ROCm; ``true`` requires such a
+    #: backend; ``false`` keeps the joint mask. It differs from the joint mask
+    #: at rounding level (about one bf16 ULP); set ``false`` for main's exact
+    #: numerics. On resume, unset follows the checkpoint.
+    use_split_context_attention: Optional[bool] = None
     #: Opt-in delayed-scale single-pass FP8 GEMMs for draft backbone attention,
     #: dense FFN (including fused SwiGLU->FP8), and target-feature fusion
     #: projections. Preserves exact ``nn.Linear`` parameter names and checkpoint

@@ -367,12 +367,15 @@ class Trainer:
                     state[STEP_OPTIONS_CONTRACT_KEY] = tuple(
                         sorted(step_options.items())
                     )
-            # Checkpoints written before anchor_sampling existed drew anchors
-            # on the device; pre-registry checkpoints used AdamW, the default
-            # param-group policy, min_lr_ratio=0.0, and no extra options.
+            # Checkpoints written before the Triton QK-Norm+RoPE, RMSNorm and
+            # split-attention kernels ran without them; checkpoints written
+            # before anchor_sampling existed drew anchors on the device;
+            # pre-registry checkpoints used AdamW, the default param-group
+            # policy, min_lr_ratio=0.0, and no extra options.
             for legacy_key, legacy_default in (
                 ("canonical_use_fused_qknorm_rope", False),
                 ("canonical_use_fused_rmsnorm", False),
+                ("canonical_use_split_context_attention", False),
                 ("canonical_fp8_backbone", False),
                 ("canonical_anchor_sampling", "device"),
                 ("canonical_optimizer", "adamw"),
@@ -383,16 +386,16 @@ class Trainer:
             ):
                 if legacy_key not in state:
                     state = {**state, legacy_key: legacy_default}
-            # Before quantized frozen heads, a recorded loss policy always
-            # used the original head precision. Keep explicit changes strict.
-            execution = state.get("canonical_loss_execution")
-            if isinstance(execution, dict) and "frozen_head_precision" not in execution:
+            if "canonical_loss_execution" in state:
+                from specforge.algorithms.objectives.execution_options import (
+                    fill_absent_execution,
+                )
+
                 state = {
                     **state,
-                    "canonical_loss_execution": {
-                        **execution,
-                        "frozen_head_precision": "none",
-                    },
+                    "canonical_loss_execution": fill_absent_execution(
+                        state["canonical_loss_execution"]
+                    ),
                 }
             # Every checkpoint written before named loss terms stores a flat
             # canonical_loss, whatever else its record holds.
@@ -413,12 +416,6 @@ class Trainer:
                 upgraded_draft = fill_absent_mtp(saved_draft)
                 if upgraded_draft != saved_draft:
                     state = {**state, "canonical_draft_config": upgraded_draft}
-            if isinstance(strategy_kwargs, StepRuntimeConfig):
-                for key, adopt in strategy_kwargs.adopt_on_resume.items():
-                    if key in state:
-                        resume_contract[key] = persisted_contract[key] = adopt(
-                            state[key]
-                        )
             for key, current in resume_contract.items():
                 if key == "canonical_loss_implementations":
                     saved = state.get(key)
