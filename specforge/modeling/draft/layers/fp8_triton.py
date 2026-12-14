@@ -1,8 +1,8 @@
 """Delayed-scale single-pass FP8 Triton linear and SwiGLU-down kernels.
 
 All state is kept in plain Python ``DelayedFP8State`` objects (never registered
-as ``nn.Parameter`` or ``nn.Buffer``) so model ``state_dict()`` keys and
-checkpoints stay 100% identical to BF16/FP16 models. All Triton kernels use
+as parameters or buffers). Training saves the scaling history separately
+from exported draft weights. All Triton kernels use
 64-bit pointer arithmetic to support large ``M * N`` activation tensors.
 """
 
@@ -11,7 +11,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.autograd.function import once_differentiable
@@ -24,6 +23,7 @@ except ImportError:
     tl = None
 
 __all__ = [
+    "DelayedFP8Scales",
     "DelayedFP8State",
     "collect_fp8_states",
     "delayed_fp8_linear",
@@ -135,13 +135,15 @@ if triton is not None:
         if bmax > tl.load(next_amax_ptr + slot):
             tl.atomic_max(next_amax_ptr + slot, bmax)
         q = tl.clamp(x * inv_s, -448.0, 448.0).to(tl.float8e4nv)
+        # Use transposed strides for the second store in both quantizers.
+        # Transposing the FP8 tile and predicate can drop lanes on Hopper.
         if need_n:
             tl.store(y_ptr + rm[:, None] * num_cols + rn[None, :], q, mask=mask)
         if need_t:
             tl.store(
-                yt_ptr + rn[:, None] * rows_pad + rm[None, :],
-                tl.trans(q),
-                mask=tl.trans(mask),
+                yt_ptr + rm[:, None] + rn[None, :] * rows_pad,
+                q,
+                mask=mask,
             )
 
     @triton.jit
@@ -180,9 +182,9 @@ if triton is not None:
         tl.store(y_ptr + rm[:, None] * inter_size + rn[None, :], q, mask=mask)
         if need_t:
             tl.store(
-                yt_ptr + rn[:, None] * rows_pad + rm[None, :],
-                tl.trans(q),
-                mask=tl.trans(mask),
+                yt_ptr + rm[:, None] + rn[None, :] * rows_pad,
+                q,
+                mask=mask,
             )
 
     @triton.jit
@@ -739,77 +741,76 @@ def collect_fp8_states(
     return states, shared_inputs
 
 
-@torch.no_grad()
-def step_fp8_scales(
-    model: nn.Module,
-    *,
-    process_group=None,
-) -> int:
-    """Update all delayed-FP8 scales after an optimizer step with DP max sync.
+class DelayedFP8Scales:
+    """Projection and shared input scales in deterministic module order."""
 
-    Packs every active amax buffer into a single contiguous FP32 tensor so
-    distributed training performs one fused ``all_reduce(MAX)`` across data-parallel
-    ranks, guaranteeing rank-symmetric FP8 scales.
+    def __init__(self, model: nn.Module) -> None:
+        self.states, self.shared = collect_fp8_states(model)
 
-    Returns:
-        Number of ``DelayedFP8State`` entries updated.
-    """
-    states, shared_inputs = collect_fp8_states(model)
-    if not states and not shared_inputs:
+    def _pairs(self):
+        for st in self.states:
+            yield st.sx, st.ax
+            yield st.sw, st.aw
+            yield st.sg, st.ag
+        for sh in self.shared:
+            yield sh.sx, sh.ax
+
+    def maxima(self) -> Tensor:
+        """Pack all local maxima for a single cross-rank reduction."""
+        return torch.stack([buckets for _, buckets in self._pairs()]).amax(dim=1)
+
+    @torch.no_grad()
+    def update(self, maxima: Tensor) -> None:
+        """Apply pooled maxima, keeping the previous scale for inactive projections."""
+        scales, buckets = zip(*self._pairs())
+        updated = torch.where(
+            maxima > 0.0,
+            maxima.clamp(min=_MIN_SCALE_AMAX) * (1.0 / _FP8_E4M3_MAX),
+            torch.stack(scales),
+        )
+        for scale, value in zip(scales, updated.unbind(), strict=True):
+            scale.copy_(value)
+        for buf in buckets:
+            buf.zero_()
+        for st in self.states:
+            st.scale_epoch += 1
+            st.invalidate_weight_cache()
+
+    def state_dict(self) -> dict:
+        # Include in-flight maxima so an evaluation pass can be rolled back
+        # even between micro-batches. Stacking gives a detached snapshot.
+        scales, buckets = zip(*self._pairs())
+        return {
+            "scales": torch.stack(scales),
+            "buckets": torch.stack(buckets),
+            "projections": [
+                (st.fwd_initialized, st.bwd_initialized, st.scale_epoch)
+                for st in self.states
+            ],
+            "shared": [sh.initialized for sh in self.shared],
+        }
+
+    @torch.no_grad()
+    def load_state_dict(self, state) -> None:
+        device = self.states[0].sx.device
+        scales = state["scales"].to(device)
+        buckets = state["buckets"].to(device)
+        for (scale, buf), value, saved in zip(
+            self._pairs(), scales, buckets, strict=True
+        ):
+            scale.copy_(value)
+            buf.copy_(saved)
+        for st, flags in zip(self.states, state["projections"], strict=True):
+            st.fwd_initialized, st.bwd_initialized, st.scale_epoch = flags
+            st.invalidate_weight_cache()
+        for sh, initialized in zip(self.shared, state["shared"], strict=True):
+            sh.initialized = initialized
+
+
+def step_fp8_scales(model: nn.Module) -> int:
+    """Advance delayed scaling in a standalone, single-rank training loop."""
+    scales = getattr(model, "delayed_scales", None)
+    if scales is None:
         return 0
-    device = states[0].device if states else shared_inputs[0].device
-    amaxes: list[Tensor] = []
-    for st in states:
-        amaxes.append(st.ax.amax())
-        amaxes.append(st.aw.amax())
-        amaxes.append(st.ag.amax())
-    for sh in shared_inputs:
-        amaxes.append(sh.ax.amax())
-    packed = torch.stack(amaxes).to(device=device, dtype=torch.float32)
-
-    if dist.is_available() and dist.is_initialized():
-        world_size = (
-            dist.get_world_size(process_group)
-            if process_group is not None
-            else dist.get_world_size()
-        )
-        if world_size > 1:
-            dist.all_reduce(packed, op=dist.ReduceOp.MAX, group=process_group)
-
-    idx = 0
-    inv_max = 1.0 / _FP8_E4M3_MAX
-    for st in states:
-        ax_val = packed[idx]
-        aw_val = packed[idx + 1]
-        ag_val = packed[idx + 2]
-        idx += 3
-        st.sx.copy_(
-            torch.where(
-                ax_val > 0.0, ax_val.clamp(min=_MIN_SCALE_AMAX) * inv_max, st.sx
-            )
-        )
-        st.sw.copy_(
-            torch.where(
-                aw_val > 0.0, aw_val.clamp(min=_MIN_SCALE_AMAX) * inv_max, st.sw
-            )
-        )
-        st.sg.copy_(
-            torch.where(
-                ag_val > 0.0, ag_val.clamp(min=_MIN_SCALE_AMAX) * inv_max, st.sg
-            )
-        )
-        st.ax.zero_()
-        st.aw.zero_()
-        st.ag.zero_()
-        st.scale_epoch += 1
-        st.invalidate_weight_cache()
-    for sh in shared_inputs:
-        ax_val = packed[idx]
-        idx += 1
-        sh.sx.copy_(
-            torch.where(
-                ax_val > 0.0, ax_val.clamp(min=_MIN_SCALE_AMAX) * inv_max, sh.sx
-            )
-        )
-        sh.ax.zero_()
-    return len(states)
+    scales.update(scales.maxima())
+    return len(scales.states)

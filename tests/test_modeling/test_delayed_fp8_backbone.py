@@ -12,6 +12,7 @@ from specforge.algorithms.objectives import build_objective_model
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.layers.fp8_triton import (
     DelayedFP8State,
+    _delayed_quant_fp8,
     _SharedInputScale,
     collect_fp8_states,
     delayed_fp8_linear,
@@ -60,6 +61,15 @@ class DelayedFP8CPUValidationTest(unittest.TestCase):
     "Delayed-scale FP8 backbone requires CUDA sm>=8.9",
 )
 class DelayedFP8BackboneCUDATest(unittest.TestCase):
+    def test_quantized_transpose_matches_every_lane_including_padding(self):
+        for rows, cols in ((64, 128), (19, 64), (129, 256)):
+            with self.subTest(rows=rows, cols=cols):
+                x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
+                state = DelayedFP8State(x.device)
+                q, qt = _delayed_quant_fp8(x, state.sx, state.ax)
+                torch.testing.assert_close(q.float(), qt.t().float(), atol=0, rtol=0)
+                self.assertEqual(q[rows:].float().count_nonzero().item(), 0)
+
     def test_delayed_fp8_linear_parity_bias_and_dead_dx_skip(self):
         torch.manual_seed(101)
         for rows, use_bias, req_x_grad in (
@@ -212,6 +222,7 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
             use_liger=True,
             use_fused_conv=True,
             use_fused_qknorm_rope=True,
+            use_fused_rmsnorm=True,
             fp8_backbone=True,
         )
         self.assertTrue(fp8_backbone_enabled(model_fp8))

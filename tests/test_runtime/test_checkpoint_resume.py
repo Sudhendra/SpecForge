@@ -919,7 +919,21 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             )
             trainer.fit()
             checkpoint = os.path.realpath(os.path.join(out, "rz-latest"))
-            current = {key: True, "canonical_use_fused_rmsnorm": False}
+            current = {
+                key: True,
+                "canonical_use_fused_rmsnorm": False,
+                "canonical_fp8_backbone": False,
+            }
+            with self.assertRaisesRegex(ValueError, "canonical_fp8_backbone"):
+                self._make_trainer(
+                    out,
+                    feat_dir=features,
+                    max_steps=2,
+                    resume_from=checkpoint,
+                    strategy_kwargs=runtime(
+                        {**current, key: False, "canonical_fp8_backbone": True}
+                    ),
+                )
             with self.assertRaisesRegex(ValueError, key):
                 self._make_trainer(
                     out,
@@ -943,6 +957,7 @@ class TestTrainerResumeEntrypoint(unittest.TestCase):
             )
             self.assertIs(state[key], False)
             self.assertIs(state["canonical_use_fused_rmsnorm"], False)
+            self.assertIs(state["canonical_fp8_backbone"], False)
 
     def test_bound_algorithm_resume_contract_is_saved_and_validated(self):
         from specforge.algorithms.common.providers import StepRuntimeConfig

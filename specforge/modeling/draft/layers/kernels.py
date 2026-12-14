@@ -98,9 +98,7 @@ def adopt_recorded_qknorm_rope(model, enabled: bool) -> bool:
 
 def fp8_backbone_enabled(model) -> bool:
     """Return whether delayed-scale FP8 backbone projections are enabled on ``model``."""
-    return any(
-        getattr(module, "_fp8_bundle", None) is not None for module in model.modules()
-    )
+    return getattr(model, "delayed_scales", None) is not None
 
 
 def _configure_fp8_backbone(model, *, enabled: bool) -> bool:
@@ -111,6 +109,7 @@ def _configure_fp8_backbone(model, *, enabled: bool) -> bool:
     fusions = [m for m in model.modules() if isinstance(m, TargetFeatureFusion)]
 
     if not enabled:
+        model.delayed_scales = None
         for module in (*attentions, *ffns, *fusions):
             module._fp8_bundle = None
         return False
@@ -153,7 +152,7 @@ def _configure_fp8_backbone(model, *, enabled: bool) -> bool:
                 f"fp8_backbone requires Ada/Hopper/Blackwell CUDA sm>=8.9, got sm_{major}{minor}"
             )
 
-    from .fp8_triton import DelayedFP8State, _SharedInputScale, triton
+    from .fp8_triton import DelayedFP8Scales, DelayedFP8State, _SharedInputScale, triton
 
     if triton is None:
         raise ImportError("fp8_backbone requires Triton")
@@ -181,6 +180,8 @@ def _configure_fp8_backbone(model, *, enabled: bool) -> bool:
     for fusion in fusions:
         dev = fusion.fc.weight.device
         fusion._fp8_bundle = (DelayedFP8State(dev),)
+
+    model.delayed_scales = DelayedFP8Scales(model)
 
     logging.getLogger(__name__).info(
         "Delayed-scale FP8 backbone enabled (%d attention, %d FFN, %d fusion modules)",
