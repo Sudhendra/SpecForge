@@ -49,6 +49,7 @@ class DelayedFP8CPUValidationTest(unittest.TestCase):
     def test_drafts_it_would_only_partly_cover_are_refused(self):
         from tests.test_config.test_draft_mtp_spec import mtp_config
         from tests.test_modeling.test_canonical_dflash_layouts import mla
+        from tests.test_modeling.test_canonical_dspark import deepseek_v41_model_config
         from tests.test_modeling.test_canonical_eagle3 import (
             model_config as eagle_config,
         )
@@ -56,6 +57,7 @@ class DelayedFP8CPUValidationTest(unittest.TestCase):
 
         for config, uncovered in (
             (mla(_dflash2_aligned_config()), "MLAAttention"),
+            (deepseek_v41_model_config(), "DeepseekV4Attention, MoEFFN"),
             (moe_draft_config(), "MoEFFN"),
             (mtp_config(), "MTPInputFusion"),
             # The cached EAGLE rollout projects Q/K/V outside GQAAttention.forward.
