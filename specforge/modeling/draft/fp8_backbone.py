@@ -92,43 +92,45 @@ def configure_fp8_backbone(model) -> None:
 
     try:
         from .layers.fp8_triton import (
+            DelayedFP8Projections,
             DelayedFP8Scales,
-            DelayedFP8State,
-            _SharedInputScale,
+            DelayedFP8Weight,
         )
     except ModuleNotFoundError as error:
         if (error.name or "").split(".")[0] != "triton":
             raise
         raise ImportError("fp8_backbone requires Triton") from error
 
-    states, shared = [], []
+    projections = []
 
-    def projections(device, count):
-        created = [DelayedFP8State(device) for _ in range(count)]
-        states.extend(created)
+    def project(device, *weights):
+        created = DelayedFP8Projections(weights, device)
+        projections.append(created)
         return created
 
-    def shared_input(device):
-        scale = _SharedInputScale.create(device)
-        shared.append(scale)
-        return scale
-
     # Module order fixes the order of the pooled maxima and of the saved scales.
+    # Each linear has one weight state, shared by every input it projects.
     for module in model.modules():
         if isinstance(module, GQAAttention):
-            # Hidden and target-context inputs; q, k, v, context k, v and o.
             device = module.q_proj.weight.device
-            module._fp8_bundle = (
-                shared_input(device),
-                shared_input(device),
-                *projections(device, 6),
+            q, k, v, o = (DelayedFP8Weight(device) for _ in range(4))
+            # Hidden states, target context and attention output.
+            module._fp8_projections = (
+                project(device, q, k, v),
+                project(device, k, v),
+                project(device, o),
             )
         elif isinstance(module, DenseFFN):
             device = module.gate_proj.weight.device
-            module._fp8_bundle = (shared_input(device), *projections(device, 3))
+            gate, up, down = (DelayedFP8Weight(device) for _ in range(3))
+            module._fp8_projections = (
+                project(device, gate, up),
+                project(device, down),
+            )
         elif isinstance(module, TargetFeatureFusion):
-            module._fp8_bundle = tuple(projections(module.fc.weight.device, 1))
-    model.delayed_scales = DelayedFP8Scales(states, shared)
+            device = module.fc.weight.device
+            module._fp8_projections = (project(device, DelayedFP8Weight(device)),)
+    model.delayed_scales = DelayedFP8Scales(projections)
 
     logging.getLogger(__name__).info(
         "Delayed-scale FP8 backbone enabled (%d attention, %d FFN, %d fusion modules)",

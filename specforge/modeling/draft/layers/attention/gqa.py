@@ -54,7 +54,7 @@ class GQAAttention(nn.Module):
         self.rotary_dim = rotary_dim
         self.rope = rope
         self.use_fused_qknorm_rope = False
-        self._fp8_bundle = None
+        self._fp8_projections = None
         norm = config.qk_norm_config or norm
         self.q_norm = (
             build_component(
@@ -181,31 +181,20 @@ class GQAAttention(nn.Module):
         )
         keys = context_length + length
         node = self.config
-        if self._fp8_bundle is not None:
+        if self._fp8_projections is not None:
             from ..fp8_triton import delayed_fp8_multi_linear
 
-            (
-                shared_h,
-                shared_ctx,
-                st_q,
-                st_k,
-                st_v,
-                st_k_ctx,
-                st_v_ctx,
-                _st_o,
-            ) = self._fp8_bundle
+            hidden_projections, context_projections, _ = self._fp8_projections
             q_lin, k_lin, v_lin = delayed_fp8_multi_linear(
                 hidden,
                 (self.q_proj, self.k_proj, self.v_proj),
-                (st_q, st_k, st_v),
-                shared_h,
+                hidden_projections,
             )
             if target_context is not None:
                 k_ctx, v_ctx = delayed_fp8_multi_linear(
                     target_context,
                     (self.k_proj, self.v_proj),
-                    (st_k_ctx, st_v_ctx),
-                    shared_ctx,
+                    context_projections,
                 )
                 k_lin = torch.cat((k_ctx, k_lin), dim=1)
                 v_lin = torch.cat((v_ctx, v_lin), dim=1)
@@ -327,10 +316,10 @@ class GQAAttention(nn.Module):
         )
         if gate is not None:
             output = output * gate.sigmoid()
-        if self._fp8_bundle is not None:
+        if self._fp8_projections is not None:
             from ..fp8_triton import delayed_fp8_linear
 
-            output = delayed_fp8_linear(output, self.o_proj, self._fp8_bundle[7])
+            output = delayed_fp8_linear(output, self.o_proj, self._fp8_projections[2])
         else:
             output = self.o_proj(output)
         # Inactive queries must stay zero even when the output projection has bias.

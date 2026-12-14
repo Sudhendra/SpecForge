@@ -31,17 +31,25 @@ def _runner(scales):
 
 
 def _fp8_scales():
-    # The CUDA projections' scale buffers, on the CPU: the forward stays eager,
-    # so Gloo can pool them.
+    """One projection's input, weight and gradient scales, and their owner.
+
+    The CUDA projections' scale buffers, on the CPU: the forward stays eager,
+    so Gloo can pool them.
+    """
     from specforge.modeling.draft.layers.fp8_triton import (
+        DelayedFP8Projections,
         DelayedFP8Scales,
-        DelayedFP8State,
-        _SharedInputScale,
+        DelayedFP8Weight,
     )
 
-    state = DelayedFP8State("cpu")
-    shared = _SharedInputScale.create("cpu")
-    return DelayedFP8Scales([state], [shared]), state, shared
+    projection = DelayedFP8Projections((DelayedFP8Weight("cpu"),), "cpu")
+    scales = DelayedFP8Scales([projection])
+    return (
+        scales,
+        projection.input_scale,
+        projection.weights[0].scale,
+        projection.grad_scales[0],
+    )
 
 
 class _StandInScales:
@@ -62,17 +70,16 @@ class _StandInScales:
 
 
 def _pool_maxima(rank, world, out_dir):
-    scales, state, shared = _fp8_scales()
+    scales, inputs, weight, gradient = _fp8_scales()
     runner, window = _runner(scales)
-    state.ax[0] = 448 * (rank + 1)
-    state.aw[1] = 448 * (world - rank)
-    shared.ax[2] = 448 * (rank + 3)
+    inputs.amax[0] = 448 * (rank + 1)
+    weight.amax[1] = 448 * (world - rank)
+    gradient.amax[2] = 448 * (rank + 3)
     metrics = run_window(runner, window, StepContext(accumulation_steps=1))
     return (
-        state.sx.item(),
-        state.sw.item(),
-        shared.sx.item(),
-        state.scale_epoch,
+        inputs.value.item(),
+        weight.value.item(),
+        gradient.value.item(),
         metrics.materialize()["fp8/max_saturation"],
     )
 
@@ -93,14 +100,40 @@ class DelayedScalesTest(unittest.TestCase):
                 self.assertEqual(scales.updates, 0)
 
     @requires_triton
+    def test_a_weight_projected_from_two_inputs_is_pooled_once(self):
+        from specforge.modeling.draft.layers.fp8_triton import (
+            DelayedFP8Projections,
+            DelayedFP8Scales,
+            DelayedFP8Weight,
+        )
+
+        # Like k_proj, read by the hidden states and by the target context.
+        query, key = DelayedFP8Weight("cpu"), DelayedFP8Weight("cpu")
+        hidden = DelayedFP8Projections((query, key), "cpu")
+        context = DelayedFP8Projections((key,), "cpu")
+        scales = DelayedFP8Scales([hidden, context])
+        self.assertEqual(scales.weights, [query, key])
+        self.assertEqual(
+            scales.scales,
+            [
+                query.scale,
+                key.scale,
+                hidden.input_scale,
+                *hidden.grad_scales,
+                context.input_scale,
+                *context.grad_scales,
+            ],
+        )
+
+    @requires_triton
     def test_saturation_is_the_maximum_over_the_range_its_scale_covers(self):
-        scales, state, shared = _fp8_scales()
-        state.sx.fill_(0.5)
-        maxima = torch.zeros(4)
-        maxima[0] = 448
-        maxima[3] = 0.5
+        scales, inputs, _, _ = _fp8_scales()
+        inputs.value.fill_(0.5)
+        maxima = torch.zeros(3)
+        maxima[1] = 448
+        maxima[2] = 0.5
         self.assertEqual(scales.saturation(maxima).item(), 2.0)
-        maxima[1] = float("inf")
+        maxima[0] = float("inf")
         self.assertFalse(scales.saturation(maxima).isfinite())
 
     @requires_triton
@@ -108,41 +141,36 @@ class DelayedScalesTest(unittest.TestCase):
         dist.is_available() and dist.is_gloo_available(), "requires Gloo"
     )
     def test_optimizer_step_pools_each_maximum_across_ranks(self):
-        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1, 1792)] * 2)
+        self.assertEqual(spawn_gloo(_pool_maxima), [(2, 2, 4, 1792)] * 2)
 
     @requires_triton
     def test_evaluation_and_resume_preserve_training_scales(self):
-        scales, state, shared = _fp8_scales()
+        scales, inputs, weight, gradient = _fp8_scales()
         runner, _ = _runner(scales)
-        state.fwd_initialized = shared.initialized = True
-        state.ax[0] = 448
-        state.ag[2] = 896
-        shared.ax[1] = 1344
+        inputs.initialized = True
+        inputs.amax[0] = 448
+        gradient.amax[2] = 896
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             with runner.evaluation():
-                state.ax.fill_(1e6)
-                shared.ax.fill_(1e6)
-                state.bwd_initialized = True
-                state.sw.fill_(42)
+                inputs.amax.fill_(1e6)
+                gradient.amax.fill_(1e6)
+                weight.initialized = True
+                weight.value.fill_(42)
                 raise RuntimeError("interrupted")
         scales.update(scales.maxima())
-        self.assertEqual(state.sx, 1)
-        self.assertEqual(state.sg, 2)
-        self.assertAlmostEqual(shared.sx.item(), 3, places=6)
-        self.assertAlmostEqual(state.sw.item(), 1 / 448)
+        self.assertEqual(inputs.value, 1)
+        self.assertEqual(gradient.value, 2)
+        self.assertAlmostEqual(weight.value.item(), 1 / 448)
         saved = runner.checkpoint_state()
         self.assertFalse(any("delayed_scales" in k for k in saved.draft))
-        state.sx.zero_()
-        restored_scales, restored, inputs = _fp8_scales()
+        inputs.value.zero_()
+        restored_scales, *restored = _fp8_scales()
         resumed, _ = _runner(restored_scales)
         resumed.load_resume(saved.rank)
-        self.assertTrue(restored.fwd_initialized)
-        self.assertFalse(restored.bwd_initialized)
-        self.assertTrue(inputs.initialized)
-        self.assertEqual(restored.scale_epoch, 1)
-        self.assertEqual(restored.sx, 1)
-        self.assertEqual(restored.sg, 2)
-        self.assertAlmostEqual(inputs.sx.item(), 3, places=6)
+        self.assertEqual([s.initialized for s in restored], [True, False, False])
+        torch.testing.assert_close(
+            torch.stack([s.value for s in restored]), torch.tensor([1, 1 / 448, 2])
+        )
         # A weights-only step-0 checkpoint has no rank state to restore.
         resumed.load_resume({})
-        self.assertEqual(restored.sx, 1)
+        self.assertEqual(restored[0].value, 1)

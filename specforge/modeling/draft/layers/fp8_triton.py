@@ -1,14 +1,12 @@
 """Delayed-scale single-pass FP8 Triton linear and SwiGLU-down kernels.
 
-All state is kept in plain Python ``DelayedFP8State`` objects (never registered
-as parameters or buffers). Training saves the scaling history separately
-from exported draft weights. All Triton kernels use
-64-bit pointer arithmetic to support large ``M * N`` activation tensors.
+Scales live in plain Python objects (never parameters or buffers): one per
+projection input, linear weight and projection output gradient. Training saves
+them separately from exported draft weights. All Triton kernels use 64-bit
+pointer arithmetic to support large ``M * N`` activation tensors.
 """
 
 from __future__ import annotations
-
-from dataclasses import dataclass
 
 import torch
 import torch.nn.functional as F
@@ -23,8 +21,10 @@ except ImportError:
     raise
 
 __all__ = [
+    "DelayedFP8Projections",
     "DelayedFP8Scales",
-    "DelayedFP8State",
+    "DelayedFP8Weight",
+    "DelayedScale",
     "delayed_fp8_linear",
     "delayed_fp8_multi_linear",
     "fused_swiglu_down_fp8",
@@ -35,43 +35,67 @@ _MIN_SCALE_AMAX = 1e-12
 _AMAX_BUCKETS = 64
 
 
-class DelayedFP8State:
-    """Mutable per-projection delayed-scaling state (not persisted in state_dict)."""
+class DelayedScale:
+    """One FP8 scale, the bucketed maxima that set the next one, and whether it is set.
+
+    Until it is set, its first use sets it from that tensor's own maximum.
+    """
 
     def __init__(self, device: torch.device | str) -> None:
-        self.sx = torch.tensor(1.0 / _FP8_E4M3_MAX, device=device, dtype=torch.float32)
-        self.sw = torch.tensor(1.0 / _FP8_E4M3_MAX, device=device, dtype=torch.float32)
-        self.sg = torch.tensor(1.0 / _FP8_E4M3_MAX, device=device, dtype=torch.float32)
-        self.ax = torch.zeros((_AMAX_BUCKETS,), device=device, dtype=torch.float32)
-        self.aw = torch.zeros((_AMAX_BUCKETS,), device=device, dtype=torch.float32)
-        self.ag = torch.zeros((_AMAX_BUCKETS,), device=device, dtype=torch.float32)
-        self.fwd_initialized = False
-        self.bwd_initialized = False
-        self.scale_epoch = 0
-        self._w_cache_key: tuple[int, int, int] | None = None
-        self._wq_cache: Tensor | None = None
-        self._wqt_cache: Tensor | None = None
-
-    def invalidate_weight_cache(self) -> None:
-        self._w_cache_key = None
-        self._wq_cache = None
-        self._wqt_cache = None
-
-
-@dataclass
-class _SharedInputScale:
-    """Shared input activation scale/amax for projections reading the same tensor."""
-
-    sx: Tensor
-    ax: Tensor
-    initialized: bool = False
-
-    @classmethod
-    def create(cls, device: torch.device | str) -> _SharedInputScale:
-        return cls(
-            sx=torch.tensor(1.0 / _FP8_E4M3_MAX, device=device, dtype=torch.float32),
-            ax=torch.zeros((_AMAX_BUCKETS,), device=device, dtype=torch.float32),
+        self.value = torch.tensor(
+            1.0 / _FP8_E4M3_MAX, device=device, dtype=torch.float32
         )
+        self.amax = torch.zeros((_AMAX_BUCKETS,), device=device, dtype=torch.float32)
+        self.initialized = False
+
+    def initialize_from(self, tensor: Tensor) -> None:
+        self.value.copy_(
+            tensor.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
+        )
+        self.initialized = True
+
+
+class DelayedFP8Weight:
+    """A linear weight's scale and FP8 copies, shared by every projection of it.
+
+    The copies are reused across micro-batches until the weight changes or
+    ``clear_cache`` runs (on every scale update and load).
+    """
+
+    def __init__(self, device: torch.device | str) -> None:
+        self.scale = DelayedScale(device)
+        self._key: tuple[int, int] | None = None
+        self._wq: Tensor | None = None
+        self._wqt: Tensor | None = None
+
+    def quantize(self, weight: Tensor, *, need_t: bool) -> tuple[Tensor, Tensor | None]:
+        if not self.scale.initialized:
+            self.scale.initialize_from(weight)
+        key = (weight._version, weight.data_ptr())
+        if self._key != key or (need_t and self._wqt is None):
+            self._wq, self._wqt = _delayed_quant_fp8(
+                weight, self.scale.value, self.scale.amax, need_n=True, need_t=need_t
+            )
+            self._key = key
+        return self._wq, self._wqt
+
+    def clear_cache(self) -> None:
+        self._key = self._wq = self._wqt = None
+
+
+class DelayedFP8Projections:
+    """Projections of one input tensor, which is quantized once for all of them.
+
+    Holds the input's scale, each projection's weight state, and the scale of
+    each projection's output gradient.
+    """
+
+    def __init__(
+        self, weights: tuple[DelayedFP8Weight, ...], device: torch.device | str
+    ) -> None:
+        self.input_scale = DelayedScale(device)
+        self.weights = weights
+        self.grad_scales = tuple(DelayedScale(device) for _ in weights)
 
 
 @triton.jit
@@ -229,23 +253,6 @@ def _delayed_quant_fp8(
     return (y if need_n else None), (yt if need_t else None)
 
 
-def _get_or_quantize_weight(
-    weight: Tensor, state: DelayedFP8State, *, need_t: bool
-) -> tuple[Tensor, Tensor | None]:
-    cache_key = (weight._version, weight.data_ptr(), state.scale_epoch)
-    if (
-        state._w_cache_key == cache_key
-        and state._wq_cache is not None
-        and (not need_t or state._wqt_cache is not None)
-    ):
-        return state._wq_cache, state._wqt_cache
-    wq, wqt = _delayed_quant_fp8(weight, state.sw, state.aw, need_n=True, need_t=need_t)
-    state._w_cache_key = cache_key
-    state._wq_cache = wq
-    state._wqt_cache = wqt
-    return wq, wqt
-
-
 class _DelayedFP8LinearFn(torch.autograd.Function):
     @staticmethod
     def forward(
@@ -253,7 +260,7 @@ class _DelayedFP8LinearFn(torch.autograd.Function):
         x: Tensor,
         weight: Tensor,
         bias: Tensor | None,
-        state: DelayedFP8State,
+        projection: DelayedFP8Projections,
         grad_enabled: bool,
     ):
         if torch.compiler.is_compiling():
@@ -263,20 +270,20 @@ class _DelayedFP8LinearFn(torch.autograd.Function):
         rows = x2.shape[0]
         need_dx = grad_enabled and x.requires_grad
         need_dw = grad_enabled and weight.requires_grad
-        if not state.fwd_initialized:
-            state.sx.copy_(
-                x2.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
-            state.sw.copy_(
-                weight.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
-            state.fwd_initialized = True
+        x_scale = projection.input_scale
+        (w_state,) = projection.weights
+        if not x_scale.initialized:
+            x_scale.initialize_from(x2)
         xq, xqt = _delayed_quant_fp8(
-            x2, state.sx, state.ax, need_n=True, need_t=need_dw
+            x2, x_scale.value, x_scale.amax, need_n=True, need_t=need_dw
         )
-        wq, wqt = _get_or_quantize_weight(weight, state, need_t=need_dx)
+        wq, wqt = w_state.quantize(weight, need_t=need_dx)
         y2 = torch._scaled_mm(
-            xq, wq.t(), scale_a=state.sx, scale_b=state.sw, out_dtype=x.dtype
+            xq,
+            wq.t(),
+            scale_a=x_scale.value,
+            scale_b=w_state.scale.value,
+            out_dtype=x.dtype,
         )[:rows]
         if bias is not None:
             y2 = y2 + bias
@@ -284,7 +291,7 @@ class _DelayedFP8LinearFn(torch.autograd.Function):
             xqt if need_dw else None,
             wqt if need_dx else None,
         )
-        ctx.state = state
+        ctx.projection = projection
         ctx.x_shape = x_shape
         ctx.w_dtype = weight.dtype
         ctx.bias_dtype = bias.dtype if bias is not None else None
@@ -295,38 +302,37 @@ class _DelayedFP8LinearFn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: Tensor):
         xqt, wqt = ctx.saved_tensors
-        state = ctx.state
+        projection = ctx.projection
+        (w_state,) = projection.weights
+        (g_scale,) = projection.grad_scales
         need_dx = ctx.needs_input_grad[0]
         need_dw = ctx.needs_input_grad[1]
         need_db = ctx.has_bias and ctx.needs_input_grad[2]
 
         gy2 = grad_out.reshape(-1, grad_out.shape[-1]).contiguous()
         rows = gy2.shape[0]
-        if not state.bwd_initialized:
-            state.sg.copy_(
-                gy2.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
-            state.bwd_initialized = True
+        if not g_scale.initialized:
+            g_scale.initialize_from(gy2)
 
         dx = dw = db = None
         if need_dx or need_dw:
             gyq, gyqt = _delayed_quant_fp8(
-                gy2, state.sg, state.ag, need_n=need_dx, need_t=need_dw
+                gy2, g_scale.value, g_scale.amax, need_n=need_dx, need_t=need_dw
             )
             if need_dx:
                 dx = torch._scaled_mm(
                     gyq,
                     wqt.t(),
-                    scale_a=state.sg,
-                    scale_b=state.sw,
+                    scale_a=g_scale.value,
+                    scale_b=w_state.scale.value,
                     out_dtype=grad_out.dtype,
                 )[:rows].view(ctx.x_shape)
             if need_dw:
                 dw = torch._scaled_mm(
                     gyqt,
                     xqt.t(),
-                    scale_a=state.sg,
-                    scale_b=state.sx,
+                    scale_a=g_scale.value,
+                    scale_b=projection.input_scale.value,
                     out_dtype=ctx.w_dtype,
                 )
         if need_db:
@@ -341,14 +347,13 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
     def forward(
         ctx,
         x: Tensor,
-        shared_x: _SharedInputScale,
-        states: tuple[DelayedFP8State, ...],
+        projections: DelayedFP8Projections,
         grad_enabled: bool,
         *weights_and_biases: Tensor | None,
     ):
         if torch.compiler.is_compiling():
             raise ValueError("fp8_backbone does not support torch.compile")
-        num_proj = len(states)
+        num_proj = len(projections.weights)
         weights = [weights_and_biases[2 * i] for i in range(num_proj)]
         biases = [weights_and_biases[2 * i + 1] for i in range(num_proj)]
 
@@ -358,27 +363,23 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
         need_dx = grad_enabled and x.requires_grad
         any_need_dw = grad_enabled and any(w.requires_grad for w in weights)
 
-        if not shared_x.initialized:
-            shared_x.sx.copy_(
-                x2.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
-            shared_x.initialized = True
+        x_scale = projections.input_scale
+        if not x_scale.initialized:
+            x_scale.initialize_from(x2)
         xq, xqt = _delayed_quant_fp8(
-            x2, shared_x.sx, shared_x.ax, need_n=True, need_t=any_need_dw
+            x2, x_scale.value, x_scale.amax, need_n=True, need_t=any_need_dw
         )
 
         outputs = []
         saved_wqts: list[Tensor | None] = []
-        for weight, bias, st in zip(weights, biases, states):
-            if not st.fwd_initialized:
-                st.sw.copy_(
-                    weight.abs().amax().float().clamp(min=_MIN_SCALE_AMAX)
-                    / _FP8_E4M3_MAX
-                )
-                st.fwd_initialized = True
-            wq, wqt = _get_or_quantize_weight(weight, st, need_t=need_dx)
+        for weight, bias, w_state in zip(weights, biases, projections.weights):
+            wq, wqt = w_state.quantize(weight, need_t=need_dx)
             y2 = torch._scaled_mm(
-                xq, wq.t(), scale_a=shared_x.sx, scale_b=st.sw, out_dtype=x.dtype
+                xq,
+                wq.t(),
+                scale_a=x_scale.value,
+                scale_b=w_state.scale.value,
+                out_dtype=x.dtype,
             )[:rows]
             if bias is not None:
                 y2 = y2 + bias
@@ -386,8 +387,7 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
             saved_wqts.append(wqt if need_dx else None)
 
         ctx.save_for_backward(xqt if any_need_dw else None, *saved_wqts)
-        ctx.shared_x = shared_x
-        ctx.states = states
+        ctx.projections = projections
         ctx.x_shape = x_shape
         ctx.w_dtypes = tuple(w.dtype for w in weights)
         ctx.bias_dtypes = tuple(b.dtype if b is not None else None for b in biases)
@@ -398,37 +398,35 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
     def backward(ctx, *grad_outs: Tensor):
         # Unpack once: activation checkpointing allows a single unpack.
         xqt, *wqts = ctx.saved_tensors
-        shared_x = ctx.shared_x
-        states = ctx.states
+        projections = ctx.projections
         need_dx = ctx.needs_input_grad[0]
 
         dx_accum = None
         param_grads: list[Tensor | None] = []
-        for idx, (grad_out, wqt, st) in enumerate(zip(grad_outs, wqts, states)):
-            # Weights and biases follow x, shared_x, states and grad_enabled.
-            need_dw = ctx.needs_input_grad[4 + 2 * idx]
+        for idx, (grad_out, wqt, w_state, g_scale) in enumerate(
+            zip(grad_outs, wqts, projections.weights, projections.grad_scales)
+        ):
+            # Weights and biases follow x, projections and grad_enabled.
+            need_dw = ctx.needs_input_grad[3 + 2 * idx]
             need_db = (
                 ctx.bias_dtypes[idx] is not None
-                and ctx.needs_input_grad[4 + 2 * idx + 1]
+                and ctx.needs_input_grad[3 + 2 * idx + 1]
             )
             gy2 = grad_out.reshape(-1, grad_out.shape[-1]).contiguous()
             rows = gy2.shape[0]
-            if not st.bwd_initialized:
-                st.sg.copy_(
-                    gy2.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-                )
-                st.bwd_initialized = True
+            if not g_scale.initialized:
+                g_scale.initialize_from(gy2)
             dw = db = None
             if need_dx or need_dw:
                 gyq, gyqt = _delayed_quant_fp8(
-                    gy2, st.sg, st.ag, need_n=need_dx, need_t=need_dw
+                    gy2, g_scale.value, g_scale.amax, need_n=need_dx, need_t=need_dw
                 )
                 if need_dx:
                     dx_i = torch._scaled_mm(
                         gyq,
                         wqt.t(),
-                        scale_a=st.sg,
-                        scale_b=st.sw,
+                        scale_a=g_scale.value,
+                        scale_b=w_state.scale.value,
                         out_dtype=grad_out.dtype,
                     )[:rows].view(ctx.x_shape)
                     dx_accum = dx_i if dx_accum is None else (dx_accum + dx_i)
@@ -436,14 +434,14 @@ class _DelayedFP8MultiLinearFn(torch.autograd.Function):
                     dw = torch._scaled_mm(
                         gyqt,
                         xqt.t(),
-                        scale_a=st.sg,
-                        scale_b=shared_x.sx,
+                        scale_a=g_scale.value,
+                        scale_b=projections.input_scale.value,
                         out_dtype=ctx.w_dtypes[idx],
                     )
             if need_db:
                 db = gy2.sum(dim=0, dtype=torch.float32).to(ctx.bias_dtypes[idx])
             param_grads.extend((dw, db))
-        return (dx_accum, None, None, None, *param_grads)
+        return (dx_accum, None, None, *param_grads)
 
 
 class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
@@ -453,7 +451,7 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
         gate: Tensor,
         up: Tensor,
         down_weight: Tensor,
-        state: DelayedFP8State,
+        projection: DelayedFP8Projections,
         grad_enabled: bool,
     ):
         if torch.compiler.is_compiling():
@@ -467,19 +465,10 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
         need_dgu = grad_enabled and (gate.requires_grad or up.requires_grad)
         need_dw = grad_enabled and down_weight.requires_grad
 
-        if not state.fwd_initialized:
-            act_max = (
-                (F.silu(g2.float()) * u2.float())
-                .abs()
-                .amax()
-                .clamp(min=_MIN_SCALE_AMAX)
-            )
-            state.sx.copy_(act_max / _FP8_E4M3_MAX)
-            state.sw.copy_(
-                down_weight.abs().amax().float().clamp(min=_MIN_SCALE_AMAX)
-                / _FP8_E4M3_MAX
-            )
-            state.fwd_initialized = True
+        x_scale = projection.input_scale
+        (w_state,) = projection.weights
+        if not x_scale.initialized:
+            x_scale.initialize_from(F.silu(g2.float()) * u2.float())
 
         xq = torch.empty(
             (rows_pad, inter_size), device=gate.device, dtype=torch.float8_e4m3fn
@@ -502,8 +491,8 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
             u2,
             xq,
             xqt,
-            state.sx,
-            state.ax,
+            x_scale.value,
+            x_scale.amax,
             rows,
             inter_size,
             rows_pad,
@@ -513,9 +502,13 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
             num_warps=8,
         )
 
-        wq, wqt = _get_or_quantize_weight(down_weight, state, need_t=need_dgu)
+        wq, wqt = w_state.quantize(down_weight, need_t=need_dgu)
         y2 = torch._scaled_mm(
-            xq, wq.t(), scale_a=state.sx, scale_b=state.sw, out_dtype=gate.dtype
+            xq,
+            wq.t(),
+            scale_a=x_scale.value,
+            scale_b=w_state.scale.value,
+            out_dtype=gate.dtype,
         )[:rows]
         ctx.save_for_backward(
             g2 if need_dgu else None,
@@ -523,7 +516,7 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
             xqt if need_dw else None,
             wqt if need_dgu else None,
         )
-        ctx.state = state
+        ctx.projection = projection
         ctx.prefix = prefix
         ctx.inter_size = inter_size
         ctx.w_dtype = down_weight.dtype
@@ -533,7 +526,9 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out: Tensor):
         g2, u2, xqt, wqt = ctx.saved_tensors
-        state = ctx.state
+        projection = ctx.projection
+        (w_state,) = projection.weights
+        (g_scale,) = projection.grad_scales
         need_dgate = ctx.needs_input_grad[0]
         need_dup = ctx.needs_input_grad[1]
         need_dgu = need_dgate or need_dup
@@ -541,23 +536,20 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
 
         gy2 = grad_out.reshape(-1, grad_out.shape[-1]).contiguous()
         rows = gy2.shape[0]
-        if not state.bwd_initialized:
-            state.sg.copy_(
-                gy2.abs().amax().float().clamp(min=_MIN_SCALE_AMAX) / _FP8_E4M3_MAX
-            )
-            state.bwd_initialized = True
+        if not g_scale.initialized:
+            g_scale.initialize_from(gy2)
 
         dgate = dup = dw = None
         if need_dgu or need_dw:
             gyq, gyqt = _delayed_quant_fp8(
-                gy2, state.sg, state.ag, need_n=need_dgu, need_t=need_dw
+                gy2, g_scale.value, g_scale.amax, need_n=need_dgu, need_t=need_dw
             )
             if need_dgu:
                 dact = torch._scaled_mm(
                     gyq,
                     wqt.t(),
-                    scale_a=state.sg,
-                    scale_b=state.sw,
+                    scale_a=g_scale.value,
+                    scale_b=w_state.scale.value,
                     out_dtype=grad_out.dtype,
                 )[:rows]
                 dg2 = torch.empty_like(g2)
@@ -580,35 +572,39 @@ class _FusedSwiGLUDownFP8Fn(torch.autograd.Function):
                 dw = torch._scaled_mm(
                     gyqt,
                     xqt.t(),
-                    scale_a=state.sg,
-                    scale_b=state.sx,
+                    scale_a=g_scale.value,
+                    scale_b=projection.input_scale.value,
                     out_dtype=ctx.w_dtype,
                 )
         return dgate, dup, dw, None, None
 
 
-def delayed_fp8_linear(x: Tensor, linear: nn.Linear, state: DelayedFP8State) -> Tensor:
+def delayed_fp8_linear(
+    x: Tensor, linear: nn.Linear, projection: DelayedFP8Projections
+) -> Tensor:
     """Run ``linear(x)`` using single-pass delayed-scale FP8 GEMMs."""
     # Function.forward runs without grad: pass the caller's mode so eval and
     # replay forwards skip the transposed copies.
     return _DelayedFP8LinearFn.apply(
-        x, linear.weight, linear.bias, state, torch.is_grad_enabled()
+        x, linear.weight, linear.bias, projection, torch.is_grad_enabled()
     )
 
 
 def delayed_fp8_multi_linear(
     x: Tensor,
     linears: tuple[nn.Linear, ...],
-    states: tuple[DelayedFP8State, ...],
-    shared_x: _SharedInputScale,
+    projections: DelayedFP8Projections,
 ) -> tuple[Tensor, ...]:
-    """Quantize ``x`` once and apply multiple ``nn.Linear`` projections in FP8."""
+    """Quantize ``x`` once and apply multiple ``nn.Linear`` projections in FP8.
+
+    ``projections.weights`` follow the order of ``linears``.
+    """
     flat: list[Tensor | None] = []
     for linear in linears:
         flat.append(linear.weight)
         flat.append(linear.bias)
     return _DelayedFP8MultiLinearFn.apply(
-        x, shared_x, states, torch.is_grad_enabled(), *flat
+        x, projections, torch.is_grad_enabled(), *flat
     )
 
 
@@ -616,34 +612,31 @@ def fused_swiglu_down_fp8(
     gate: Tensor,
     up: Tensor,
     down_proj: nn.Linear,
-    state: DelayedFP8State,
+    projection: DelayedFP8Projections,
 ) -> Tensor:
     """Fuse ``silu(gate) * up -> FP8`` and the bias-free ``down_proj`` GEMM."""
     return _FusedSwiGLUDownFP8Fn.apply(
-        gate, up, down_proj.weight, state, torch.is_grad_enabled()
+        gate, up, down_proj.weight, projection, torch.is_grad_enabled()
     )
 
 
 class DelayedFP8Scales:
-    """Projection and shared input scales, in the same order on every rank."""
+    """Every delayed scale of a model once, in the same order on every rank."""
 
-    def __init__(
-        self, states: list[DelayedFP8State], shared: list[_SharedInputScale]
-    ) -> None:
-        self.states = states
-        self.shared = shared
-
-    def _pairs(self):
-        for st in self.states:
-            yield st.sx, st.ax
-            yield st.sw, st.aw
-            yield st.sg, st.ag
-        for sh in self.shared:
-            yield sh.sx, sh.ax
+    def __init__(self, projections: list[DelayedFP8Projections]) -> None:
+        # Projections of the same weight share its state: collect it once.
+        self.weights = list(
+            dict.fromkeys(
+                weight for projection in projections for weight in projection.weights
+            )
+        )
+        self.scales = [weight.scale for weight in self.weights]
+        for projection in projections:
+            self.scales += (projection.input_scale, *projection.grad_scales)
 
     def maxima(self) -> Tensor:
         """Pack all local maxima for a single cross-rank reduction."""
-        return torch.stack([buckets for _, buckets in self._pairs()]).amax(dim=1)
+        return torch.stack([scale.amax for scale in self.scales]).amax(dim=1)
 
     def saturation(self, maxima: Tensor) -> Tensor:
         """Largest pooled maximum over the range its current scale covers.
@@ -651,52 +644,43 @@ class DelayedFP8Scales:
         Above 1, the last step clamped values to the FP8 range. Non-finite when
         a maximum is.
         """
-        scales = torch.stack([scale for scale, _ in self._pairs()])
-        return (maxima / (scales * _FP8_E4M3_MAX)).amax()
+        values = torch.stack([scale.value for scale in self.scales])
+        return (maxima / (values * _FP8_E4M3_MAX)).amax()
 
     @torch.no_grad()
     def update(self, maxima: Tensor) -> None:
         """Apply pooled maxima, keeping the previous scale for inactive projections."""
-        scales, buckets = zip(*self._pairs())
         updated = torch.where(
             maxima > 0.0,
             maxima.clamp(min=_MIN_SCALE_AMAX) * (1.0 / _FP8_E4M3_MAX),
-            torch.stack(scales),
+            torch.stack([scale.value for scale in self.scales]),
         )
-        for scale, value in zip(scales, updated.unbind(), strict=True):
-            scale.copy_(value)
-        for buf in buckets:
-            buf.zero_()
-        for st in self.states:
-            st.scale_epoch += 1
-            st.invalidate_weight_cache()
+        for scale, value in zip(self.scales, updated.unbind(), strict=True):
+            scale.value.copy_(value)
+            scale.amax.zero_()
+        for weight in self.weights:
+            weight.clear_cache()
 
     def state_dict(self) -> dict:
         # Include in-flight maxima so an evaluation pass can be rolled back
         # even between micro-batches. Stacking gives a detached snapshot.
-        scales, buckets = zip(*self._pairs())
         return {
-            "scales": torch.stack(scales),
-            "buckets": torch.stack(buckets),
-            "projections": [
-                (st.fwd_initialized, st.bwd_initialized, st.scale_epoch)
-                for st in self.states
-            ],
-            "shared": [sh.initialized for sh in self.shared],
+            "scales": torch.stack([scale.value for scale in self.scales]),
+            "amax": torch.stack([scale.amax for scale in self.scales]),
+            "initialized": [scale.initialized for scale in self.scales],
         }
 
     @torch.no_grad()
     def load_state_dict(self, state) -> None:
-        device = self.states[0].sx.device
-        scales = state["scales"].to(device)
-        buckets = state["buckets"].to(device)
-        for (scale, buf), value, saved in zip(
-            self._pairs(), scales, buckets, strict=True
+        for scale, value, amax, initialized in zip(
+            self.scales,
+            state["scales"],
+            state["amax"],
+            state["initialized"],
+            strict=True,
         ):
-            scale.copy_(value)
-            buf.copy_(saved)
-        for st, flags in zip(self.states, state["projections"], strict=True):
-            st.fwd_initialized, st.bwd_initialized, st.scale_epoch = flags
-            st.invalidate_weight_cache()
-        for sh, initialized in zip(self.shared, state["shared"], strict=True):
-            sh.initialized = initialized
+            scale.value.copy_(value)
+            scale.amax.copy_(amax)
+            scale.initialized = initialized
+        for weight in self.weights:
+            weight.clear_cache()

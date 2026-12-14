@@ -12,6 +12,7 @@ from torch import nn
 from specforge.algorithms.objectives import build_objective_model
 from specforge.modeling import build_draft_model
 from specforge.modeling.draft.fp8_backbone import configure_fp8_backbone
+from specforge.modeling.draft.layers.attention.gqa import GQAAttention
 from specforge.modeling.draft.layers.kernels import configure_kernels
 from tests.test_algorithms.test_objective_contracts import build_runtime, training_batch
 from tests.test_modeling.test_canonical_dflash import count_layer_calls
@@ -34,6 +35,17 @@ def _dflash2_aligned_config():
             final_logit_softcapping=None,
         ),
     )
+
+
+def _projections(count):
+    """Fresh CUDA scales for ``count`` projections of one input."""
+    from specforge.modeling.draft.layers.fp8_triton import (
+        DelayedFP8Projections,
+        DelayedFP8Weight,
+    )
+
+    weights = tuple(DelayedFP8Weight("cuda") for _ in range(count))
+    return DelayedFP8Projections(weights, "cuda")
 
 
 class DelayedFP8CPUValidationTest(unittest.TestCase):
@@ -80,23 +92,20 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
     # The kernels module requires Triton, so these tests import it themselves.
     def test_quantized_transpose_matches_every_lane_including_padding(self):
         from specforge.modeling.draft.layers.fp8_triton import (
-            DelayedFP8State,
+            DelayedScale,
             _delayed_quant_fp8,
         )
 
         for rows, cols in ((64, 128), (19, 64), (129, 256)):
             with self.subTest(rows=rows, cols=cols):
                 x = torch.randn(rows, cols, device="cuda", dtype=torch.bfloat16)
-                state = DelayedFP8State(x.device)
-                q, qt = _delayed_quant_fp8(x, state.sx, state.ax)
+                scale = DelayedScale(x.device)
+                q, qt = _delayed_quant_fp8(x, scale.value, scale.amax)
                 torch.testing.assert_close(q.float(), qt.t().float(), atol=0, rtol=0)
                 self.assertEqual(q[rows:].float().count_nonzero().item(), 0)
 
     def test_delayed_fp8_linear_parity_bias_and_dead_dx_skip(self):
-        from specforge.modeling.draft.layers.fp8_triton import (
-            DelayedFP8State,
-            delayed_fp8_linear,
-        )
+        from specforge.modeling.draft.layers.fp8_triton import delayed_fp8_linear
 
         torch.manual_seed(101)
         for rows, use_bias, req_x_grad in (
@@ -109,14 +118,15 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                     128, 64, bias=use_bias, device="cuda", dtype=torch.bfloat16
                 )
                 lin_ref = copy.deepcopy(lin)
-                state = DelayedFP8State("cuda")
+                projection = _projections(1)
+                weight_state = projection.weights[0]
 
                 x = torch.randn(
                     rows, 128, device="cuda", dtype=torch.bfloat16
                 ).requires_grad_(req_x_grad)
                 x_ref = x.detach().clone().requires_grad_(req_x_grad)
 
-                y = delayed_fp8_linear(x, lin, state)
+                y = delayed_fp8_linear(x, lin, projection)
                 y_ref = lin_ref(x_ref)
                 grad_out = torch.randn_like(y)
                 y.backward(grad_out)
@@ -135,7 +145,7 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                 self.assertGreater(cos_dw, 0.995)
 
                 if req_x_grad:
-                    self.assertIsNotNone(state._wqt_cache)
+                    self.assertIsNotNone(weight_state._wqt)
                     cos_dx = F.cosine_similarity(
                         x.grad.float().flatten(), x_ref.grad.float().flatten(), dim=0
                     ).item()
@@ -143,7 +153,7 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
                 else:
                     # Dead-dX skip: transpose of weight is never allocated/computed.
                     self.assertIsNone(x.grad)
-                    self.assertIsNone(state._wqt_cache)
+                    self.assertIsNone(weight_state._wqt)
                 if use_bias:
                     torch.testing.assert_close(
                         lin.bias.grad, lin_ref.bias.grad, rtol=1e-2, atol=1e-2
@@ -151,8 +161,6 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
 
     def test_delayed_fp8_multi_linear_and_fused_swiglu_down_parity(self):
         from specforge.modeling.draft.layers.fp8_triton import (
-            DelayedFP8State,
-            _SharedInputScale,
             delayed_fp8_multi_linear,
             fused_swiglu_down_fp8,
         )
@@ -172,20 +180,13 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
         up_ref = copy.deepcopy(up_proj)
         down_ref = copy.deepcopy(down_proj)
 
-        shared_x = _SharedInputScale.create("cuda")
-        st_gate = DelayedFP8State("cuda")
-        st_up = DelayedFP8State("cuda")
-        st_down = DelayedFP8State("cuda")
-
         x = torch.randn(
             rows, hidden_size, device="cuda", dtype=torch.bfloat16, requires_grad=True
         )
         x_ref = x.detach().clone().requires_grad_()
 
-        gate, up = delayed_fp8_multi_linear(
-            x, (gate_proj, up_proj), (st_gate, st_up), shared_x
-        )
-        out = fused_swiglu_down_fp8(gate, up, down_proj, st_down)
+        gate, up = delayed_fp8_multi_linear(x, (gate_proj, up_proj), _projections(2))
+        out = fused_swiglu_down_fp8(gate, up, down_proj, _projections(1))
 
         out_ref = down_ref(F.silu(gate_ref(x_ref)) * up_ref(x_ref))
 
@@ -219,47 +220,45 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
         from specforge.modeling.draft.layers import fp8_triton
 
         lin = nn.Linear(64, 64, bias=False, device="cuda", dtype=torch.bfloat16)
-        state = fp8_triton.DelayedFP8State("cuda")
+        projection = _projections(1)
         x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         with patch.object(
             fp8_triton, "_delayed_quant_fp8", wraps=fp8_triton._delayed_quant_fp8
         ) as quantize:
             with torch.no_grad():
-                fp8_triton.delayed_fp8_linear(x, lin, state)
+                fp8_triton.delayed_fp8_linear(x, lin, projection)
             self.assertEqual(
                 [call.kwargs["need_t"] for call in quantize.call_args_list],
                 [False, False],
             )
-            fp8_triton.delayed_fp8_linear(x, lin, state).sum().backward()
+            fp8_triton.delayed_fp8_linear(x, lin, projection).sum().backward()
         self.assertIsNotNone(lin.weight.grad)
         self.assertIsNotNone(x.grad)
 
     def test_weight_cache_reuse_across_accum_and_invalidation_on_step(self):
-        from specforge.modeling.draft.layers.fp8_triton import (
-            DelayedFP8State,
-            delayed_fp8_linear,
-        )
+        from specforge.modeling.draft.layers.fp8_triton import delayed_fp8_linear
 
         torch.manual_seed(113)
         lin = nn.Linear(64, 64, bias=False, device="cuda", dtype=torch.bfloat16)
         opt = torch.optim.AdamW(lin.parameters(), lr=1e-2)
-        state = DelayedFP8State("cuda")
+        projection = _projections(1)
+        weight_state = projection.weights[0]
         x = torch.randn(32, 64, device="cuda", dtype=torch.bfloat16, requires_grad=True)
 
         # Microbatch 1 populates weight cache.
-        delayed_fp8_linear(x, lin, state).sum().backward()
-        cached_wq = state._wq_cache
+        delayed_fp8_linear(x, lin, projection).sum().backward()
+        cached_wq = weight_state._wq
         self.assertIsNotNone(cached_wq)
 
         # Microbatch 2 (before opt.step) reuses the exact cached FP8 weight tensor.
-        delayed_fp8_linear(x, lin, state).sum().backward()
-        self.assertIs(state._wq_cache, cached_wq)
+        delayed_fp8_linear(x, lin, projection).sum().backward()
+        self.assertIs(weight_state._wq, cached_wq)
 
         # Optimizer step mutates weight._version -> automatic cache invalidation.
         opt.step()
         opt.zero_grad()
-        delayed_fp8_linear(x, lin, state).sum().backward()
-        self.assertIsNot(state._wq_cache, cached_wq)
+        delayed_fp8_linear(x, lin, projection).sum().backward()
+        self.assertIsNot(weight_state._wq, cached_wq)
 
     def test_activation_checkpointing_recomputes_with_the_same_scales(self):
         # Recompute quantizes with the scales the first forward set, and its
@@ -320,8 +319,17 @@ class DelayedFP8BackboneCUDATest(unittest.TestCase):
         configure_fp8_backbone(model_fp8)
         self.assertIsNone(model_bf16.delayed_scales)
         scales = model_fp8.delayed_scales
-        self.assertGreater(len(scales.states), 0)
-        self.assertGreater(len(scales.shared), 0)
+        # Per layer: q, k, v, o, gate, up and down weights; hidden, context,
+        # attention-output, FFN and SwiGLU inputs; nine output gradients. The
+        # target-feature fusion adds a weight, an input and a gradient.
+        layers = model_fp8.backbone.num_layers
+        self.assertEqual(len(scales.weights), 7 * layers + 1)
+        self.assertEqual(len(scales.scales), 21 * layers + 3)
+        for attention in model_fp8.modules():
+            if isinstance(attention, GQAAttention):
+                hidden, context, _ = attention._fp8_projections
+                # The context projections reuse the k_proj and v_proj states.
+                self.assertEqual(hidden.weights[1:], context.weights)
 
         # State dict keys must be 100% identical to BF16 model.
         self.assertEqual(
